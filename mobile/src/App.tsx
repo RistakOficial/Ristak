@@ -1,5 +1,6 @@
 import { NOTIFICATION_FILTER_TARGETS, emptyNotificationEventFilter, notificationConditionCount, notificationFilterCatalogForTarget, removeNotificationRule, type NotificationEventFilter, notificationRule, notificationRuleField, type NotificationFilterCatalog } from '../../shared/notificationContactFilters';
 import type { ContactAdvancedFilterConfig as NotificationContactFilterConfig, ContactAdvancedRule as NotificationContactRule } from '../../shared/contactAdvancedFilterTypes';
+import { createUrgentNoticeFeed, urgentNoticeGuidance, URGENT_NOTICE_POLL_MS, type UrgentNotice } from '../../shared/urgentNotices';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -2251,9 +2252,62 @@ function PhoneShell({
     >
       {allowedNavItems.map((item) => renderSection(item.key))}
       {!dockHidden ? dock : null}
+      <NativeUrgentNoticePopup key={`${baseUrl}:${user.id}`} api={api} />
     </View>
 	  );
 	}
+
+function NativeUrgentNoticePopup({ api }: { api: RistakApiClient }) {
+  const [presentation, setPresentation] = useState<{ notice: UrgentNotice; closing: boolean } | null>(null);
+  const feedRef = useRef<ReturnType<typeof createUrgentNoticeFeed> | null>(null);
+  const closing = presentation?.closing ?? false;
+
+  useEffect(() => {
+    setPresentation(null);
+    const feed = createUrgentNoticeFeed({
+      isForeground: () => AppState.currentState === 'active',
+      onNotice: (notice) => setPresentation((current) => (
+        notice ? { notice, closing: false } : current && { ...current, closing: true }
+      )),
+      load: (signal) => api.listUrgentNotices(signal),
+      snooze: (id, signal) => api.snoozeUrgentNotice(id, signal),
+    });
+    feedRef.current = feed;
+    const refresh = () => { void feed.refresh(); };
+    refresh();
+    const interval = setInterval(refresh, URGENT_NOTICE_POLL_MS);
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') refresh();
+    });
+    return () => {
+      subscription.remove();
+      clearInterval(interval);
+      feed.dispose();
+      feedRef.current = null;
+    };
+  }, [api]);
+
+  useEffect(() => {
+    if (!closing) return;
+    const timer = setTimeout(() => setPresentation(null), CHAT_SHEET_CLOSE_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [closing]);
+
+  if (!presentation) return null;
+  const { notice } = presentation;
+  const guidance = urgentNoticeGuidance(notice, true);
+  const defer = () => { void feedRef.current?.snooze(notice.id); };
+
+  return (
+    <BottomActionSheet open closing={closing} title={notice.title} subtitle="Aviso urgente" onClose={defer}>
+      <ScrollView contentContainerStyle={styles.sheetFormBody}>
+        <Text accessibilityLiveRegion="polite" style={styles.urgentNoticeMessage}>{notice.message}</Text>
+        {guidance ? <Text style={styles.urgentNoticeMessage}>{guidance}</Text> : null}
+        <PrimaryButton label="Recordarme después" onPress={defer} />
+      </ScrollView>
+    </BottomActionSheet>
+  );
+}
 
 function AnimatedShellPage({
   active,
@@ -37138,6 +37192,11 @@ function createAppStyles() {
     gap: 12,
     padding: 16,
     paddingBottom: sheetFormBottomInset,
+  },
+  urgentNoticeMessage: {
+    color: COLORS.text,
+    fontSize: 15,
+    lineHeight: 22,
   },
   sheetPrimaryButton: {
     minHeight: 50,

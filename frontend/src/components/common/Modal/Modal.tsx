@@ -42,6 +42,9 @@ interface ModalProps {
   flushContent?: boolean
   /** Ajusta el marco al contenido, con límites de viewport y scroll interno. */
   fitContent?: boolean
+  role?: 'dialog' | 'alertdialog'
+  ariaDescribedBy?: string
+  footer?: React.ReactNode
   children?: React.ReactNode
 }
 
@@ -113,6 +116,9 @@ export const Modal: React.FC<ModalProps> = ({
   typeToConfirm,
   flushContent = false,
   fitContent = false,
+  role = 'dialog',
+  ariaDescribedBy,
+  footer,
   children
 }) => {
   const [typedConfirmation, setTypedConfirmation] = useState('')
@@ -291,9 +297,10 @@ export const Modal: React.FC<ModalProps> = ({
         ref={modalRef}
         className={`${styles.modal} ${styles[type]} ${styles[size]} ${fitContent ? styles.fitContent : ''} ${isDestructiveConfirm ? styles.destructive : ''} ${draggableSheet ? styles.bottomSheetModal : ''} ${draggableSheet && bottomSheetMoving ? styles.bottomSheetModalInteractive : ''} ${sheetExiting ? styles.bottomSheetModalExiting : ''} ${className}`.trim()}
         style={draggableSheet ? bottomSheetDismiss.sheetStyle : undefined}
-        role="dialog"
+        role={role}
         aria-modal="true"
         aria-label={title || closeAriaLabel || 'Ventana'}
+        aria-describedby={ariaDescribedBy}
         tabIndex={-1}
         data-modal=""
         data-modal-size={size}
@@ -360,7 +367,9 @@ export const Modal: React.FC<ModalProps> = ({
           </div>
         )}
 
-        {type !== 'custom' && (
+        {footer !== undefined ? (
+          <div className={styles.footer} data-modal-footer="">{footer}</div>
+        ) : type !== 'custom' && (
           <div className={styles.footer} data-modal-footer="">
             {type === 'confirm' && (
               <>

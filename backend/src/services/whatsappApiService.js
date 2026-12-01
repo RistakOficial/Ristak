@@ -480,6 +480,7 @@ const CONFIG_KEYS = {
   metaLastWebhookReceivedAt: 'whatsapp_meta_direct_last_webhook_received_at',
   metaLastRelayReceivedAt: 'whatsapp_meta_direct_last_relay_received_at',
   metaLastSubscriptionRefreshAt: 'whatsapp_meta_direct_last_subscription_refresh_at',
+  metaLastVerifiedAt: 'whatsapp_meta_direct_last_verified_at',
   metaLastError: 'whatsapp_meta_direct_last_error',
   metaDatasetId: 'whatsapp_meta_direct_dataset_id',
   metaAdAccountId: 'whatsapp_meta_direct_ad_account_id',
@@ -490,6 +491,7 @@ const CONFIG_KEYS = {
   connectedAt: 'whatsapp_api_connected_at',
   disconnectedAt: 'whatsapp_api_disconnected_at',
   lastSyncedAt: 'whatsapp_api_last_synced_at',
+  ycloudLastVerifiedAt: 'whatsapp_api_ycloud_last_verified_at',
   lastError: 'whatsapp_api_last_error'
 }
 
@@ -4495,7 +4497,7 @@ function isBlockingOfficialApiAlert(alert = {}) {
   return API_FALLBACK_ERROR_PATTERN.test(text) && !API_FALLBACK_RECIPIENT_ERROR_PATTERN.test(text)
 }
 
-async function getOfficialApiRestrictionReason({ phoneRow, config } = {}) {
+async function getOfficialApiRestrictionReason({ phoneRow, config, strict = false } = {}) {
   const directReason = getPhoneRowRestrictionReason(phoneRow)
   if (directReason) return directReason
 
@@ -4526,7 +4528,10 @@ async function getOfficialApiRestrictionReason({ phoneRow, config } = {}) {
     WHERE status = 'active'
       AND (${alertScopes.join(' OR ')})
     ORDER BY updated_at DESC
-  `, params).catch(() => [])
+  `, params).catch(error => {
+    if (strict) throw error
+    return []
+  })
   const blockingAlert = alerts.find(alert => (
     isBlockingOfficialApiAlert(alert) && !isExpiredRestrictionAlert(alert)
   ))
@@ -6263,6 +6268,33 @@ export async function restoreWhatsAppPhoneNumberContacts({ phoneNumberId } = {})
   return { restored, phoneNumberId: sourceId }
 }
 
+export async function getWhatsAppApiRecoveryAt() {
+  const config = await loadConfig({ includeSecrets: true })
+  if (!config.enabled) return null
+
+  const isMetaDirect = config.provider === META_DIRECT_PROVIDER_NAME
+  let verifiedAt
+  if (isMetaDirect) {
+    const meta = await loadMetaDirectConfig({ includeSecrets: true })
+    if (!meta.connected || !meta.systemUserToken || meta.lastError) return null
+    verifiedAt = await getAppConfig(CONFIG_KEYS.metaLastVerifiedAt)
+  } else if (config.provider === PROVIDER_NAME) {
+    if (!config.apiKey || !config.webhookEndpointId || config.webhookStatus !== 'active' || config.lastError) return null
+    verifiedAt = await getAppConfig(CONFIG_KEYS.ycloudLastVerifiedAt)
+  }
+  if (!verifiedAt) return null
+
+  const phoneNumbers = (await getPhoneNumbersFromDb()).filter(phone => (
+    (phone.provider || PROVIDER_NAME) === config.provider && Number(phone.api_send_enabled ?? 1) === 1
+  ))
+  if (!phoneNumbers.length) return null
+
+  const restrictions = await Promise.all(phoneNumbers.map(phoneRow => (
+    getOfficialApiRestrictionReason({ phoneRow, config, strict: true })
+  )))
+  return restrictions.some(Boolean) ? null : verifiedAt
+}
+
 export async function getWhatsAppApiStatus() {
   const storedConfig = await loadConfig()
   // Un GET nunca limpia credenciales ni corrige configuración. El flujo de
@@ -6577,6 +6609,9 @@ export async function connectWhatsAppApi({ apiKey, senderPhone, phoneNumberId, w
         previousPhone
       })
     }
+    if (webhookEndpoint && !webhookSetupWarning) {
+      await setAppConfig(CONFIG_KEYS.ycloudLastVerifiedAt, nowIso())
+    }
 
     const businessPhoneHints = [
       selectedPhone?.phoneNumber,
@@ -6653,6 +6688,9 @@ export async function refreshWhatsAppApi() {
 
     await setAppConfig(CONFIG_KEYS.lastSyncedAt, nowIso())
     await setAppConfig(CONFIG_KEYS.lastError, webhookSetupWarning)
+    if ((config.webhookEndpointId || config.webhookUrl) && !webhookSetupWarning) {
+      await setAppConfig(CONFIG_KEYS.ycloudLastVerifiedAt, nowIso())
+    }
     scheduleYCloudPostConnectionSync({
       apiKey: config.apiKey,
       businessPhoneHints,
@@ -12489,6 +12527,7 @@ export async function completeMetaDirectConnection({ payload = {}, rawBody = '',
     [CONFIG_KEYS.metaConnectedAt, connectedAt],
     [CONFIG_KEYS.metaDisconnectedAt, ''],
     [CONFIG_KEYS.metaLastSubscriptionRefreshAt, connectedAt],
+    [CONFIG_KEYS.metaLastVerifiedAt, connectedAt],
     [CONFIG_KEYS.metaLastError, ''],
     [CONFIG_KEYS.metaSystemUserToken, encrypt(systemUserToken)]
   ])
@@ -12935,6 +12974,9 @@ export async function testMetaDirectConnection() {
     phoneNumberId: config.phoneNumberId,
     token: config.systemUserToken,
     operational: true
+  }).catch(async error => {
+    await setAppConfig(CONFIG_KEYS.metaLastVerifiedAt, '')
+    throw error
   })
   const normalizedPhone = normalizePhoneNumberRecord({
     ...phone,
@@ -12962,6 +13004,7 @@ export async function testMetaDirectConnection() {
   ])
 
   await setAppConfig(CONFIG_KEYS.metaLastError, '')
+  await setAppConfig(CONFIG_KEYS.metaLastVerifiedAt, nowIso())
   return { ok: true, phone }
 }
 

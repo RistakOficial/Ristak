@@ -474,6 +474,8 @@ La app RN **no consume SSE**: hace polling — bandeja cada **20 s** (`CHAT_INBO
 | `getTimezone()` | `GET /api/settings/timezone` | Zona de la cuenta |
 | `getIntegrationsStatus()` | `GET /api/integrations/status` | Integraciones conectadas |
 | `getLicenseStatus()` | `GET /api/license/status` | Plan/features |
+| Avisos urgentes pendientes | `GET /api/urgent-notices` | `{success, notices:[{id,title,message,action,repeat_minutes,can_resolve}]}`. Se consulta con la sesión activa y en primer plano. |
+| Recordarme después | `POST /api/urgent-notices/:id/snooze` | `{success}`. El plazo lo calcula el servidor y se comparte entre dispositivos de esa persona en la cuenta. |
 
 **Asistente AI**
 | `getAIAgentConfig()` / `saveAIAgentConfig({apiKey?,model?})` | `GET/POST /api/ai-agent/config` | Config del asistente |

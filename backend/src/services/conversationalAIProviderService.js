@@ -1,9 +1,11 @@
 import { OpenAIProvider } from '@openai/agents'
+import { createHash } from 'node:crypto'
 import { db, getAppConfig, setAppConfig } from '../config/database.js'
 import { DEFAULT_OPENAI_MODEL, LEGACY_DEFAULT_OPENAI_MODEL } from '../config/openAIModels.js'
 import { decrypt, encrypt } from '../utils/encryption.js'
 import { logger } from '../utils/logger.js'
 import { getOpenAIModelCatalog } from './openAIModelCatalogService.js'
+import { parseStoredUtcDateTime } from '../utils/dateUtils.js'
 
 export const DEFAULT_CONVERSATIONAL_AI_PROVIDER = 'openai'
 
@@ -92,6 +94,43 @@ function buildProviderStatus(provider, patch = {}) {
 async function getEncryptedProviderKey(provider) {
   if (!provider.configKey) return null
   return getAppConfig(provider.configKey)
+}
+
+function hashCredential(encryptedKey) {
+  return createHash('sha256').update(encryptedKey).digest('hex')
+}
+
+async function recordProviderVerification(providerId, encryptedKey) {
+  await db.run(`
+    INSERT INTO conversational_ai_provider_verifications (provider_id, credential_hash, verified_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT (provider_id) DO UPDATE SET
+      credential_hash = excluded.credential_hash, verified_at = excluded.verified_at
+  `, [providerId, hashCredential(encryptedKey), new Date().toISOString()])
+}
+
+export async function getConversationalAIRecoveryAt() {
+  const rows = await db.all('SELECT provider_id, credential_hash, verified_at FROM conversational_ai_provider_verifications')
+  const verifiedAt = await Promise.all(rows.map(async row => {
+    const provider = PROVIDERS_BY_ID.get(row.provider_id)
+    if (!provider) return 0
+
+    let encrypted
+    if (provider.id === DEFAULT_CONVERSATIONAL_AI_PROVIDER) {
+      const { getAIRuntimeConfig } = await import('./aiRuntimeService.js')
+      encrypted = (await getAIRuntimeConfig()).openai_api_key_encrypted
+    } else {
+      encrypted = await getEncryptedProviderKey(provider)
+    }
+    if (!encrypted || row.credential_hash !== hashCredential(encrypted)) return 0
+
+    try {
+      return decrypt(encrypted) ? (parseStoredUtcDateTime(row.verified_at)?.toMillis() ?? 0) : 0
+    } catch {
+      return 0
+    }
+  }))
+  return Math.max(0, ...verifiedAt)
 }
 
 async function getStoredProviderApiKey(provider) {
@@ -214,6 +253,7 @@ export async function connectConversationalAIProvider(providerId, apiKey) {
     }
 
     const {
+      getAIRuntimeConfig,
       saveAIRuntimeOpenAICredentials,
       verifyOpenAIApiKey
     } = await import('./aiRuntimeService.js')
@@ -224,9 +264,10 @@ export async function connectConversationalAIProvider(providerId, apiKey) {
       throw error
     }
 
-    await saveAIRuntimeOpenAICredentials({
-      apiKey: cleanKey,
-      model: provider.defaultModel
+    await db.transaction(async () => {
+      await saveAIRuntimeOpenAICredentials({ apiKey: cleanKey, model: provider.defaultModel })
+      const config = await getAIRuntimeConfig()
+      await recordProviderVerification(provider.id, config.openai_api_key_encrypted)
     })
 
     const { syncRegisteredIntegrationCronsForProvider } = await import('../jobs/integrationCronRegistry.js')
@@ -243,7 +284,11 @@ export async function connectConversationalAIProvider(providerId, apiKey) {
   }
 
   await verifyProviderApiKey(provider, cleanKey)
-  await setAppConfig(provider.configKey, encrypt(cleanKey))
+  const encrypted = encrypt(cleanKey)
+  await db.transaction(async () => {
+    await setAppConfig(provider.configKey, encrypted)
+    await recordProviderVerification(provider.id, encrypted)
+  })
   return listConversationalAIProviders()
 }
 
@@ -255,7 +300,10 @@ export async function deleteConversationalAIProvider(providerId) {
     throw error
   }
 
-  await db.run('DELETE FROM app_config WHERE config_key = ?', [provider.configKey])
+  await db.transaction(async tx => {
+    await tx.run('DELETE FROM app_config WHERE config_key = ?', [provider.configKey])
+    await tx.run('DELETE FROM conversational_ai_provider_verifications WHERE provider_id = ?', [provider.id])
+  })
   const fallbackModel = getDefaultConversationalModelForProvider(DEFAULT_CONVERSATIONAL_AI_PROVIDER)
   await db.run(`
     UPDATE conversational_agents

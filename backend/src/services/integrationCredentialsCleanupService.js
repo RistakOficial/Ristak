@@ -32,7 +32,8 @@ export const INTEGRATION_APP_CONFIG_KEYS = {
     'whatsapp_api_webhook_url',
     'whatsapp_api_webhook_status',
     'whatsapp_api_connected_at',
-    'whatsapp_api_last_synced_at'
+    'whatsapp_api_last_synced_at',
+    'whatsapp_api_ycloud_last_verified_at'
   ],
   whatsappMetaDirect: [
     'whatsapp_meta_direct_status',
@@ -50,6 +51,7 @@ export const INTEGRATION_APP_CONFIG_KEYS = {
     'whatsapp_meta_direct_last_webhook_received_at',
     'whatsapp_meta_direct_last_relay_received_at',
     'whatsapp_meta_direct_last_subscription_refresh_at',
+    'whatsapp_meta_direct_last_verified_at',
     'whatsapp_meta_direct_last_error',
     'whatsapp_meta_direct_dataset_id',
     'whatsapp_meta_direct_ad_account_id'

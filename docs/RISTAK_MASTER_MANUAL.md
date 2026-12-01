@@ -2294,6 +2294,37 @@ Modulos de acceso principales:
   settings_domains, settings_costs, settings_media, settings_custom_fields,
   settings_api_access, settings_users.
 
+### Avisos urgentes de Ristak
+
+El equipo de Ristak publica y retira avisos generales desde el MCP de
+administración de Installer. Quien tenga abierta una sesión en navegador,
+`/movil`, Android o iOS ve un aviso a la vez. **Recordarme después** lo
+pospone para esa persona en la misma cuenta, aunque cambie de dispositivo.
+El tiempo predeterminado es de cuatro horas y se puede ajustar al publicar.
+
+Un aviso informativo se repite hasta que el equipo de Ristak lo retire. Para
+una reconexión se elige WhatsApp QR, WhatsApp API, Facebook, Google Calendar o
+la conexión de IA del Chatbot. El navegador abre la configuración
+correspondiente para quien tenga permiso de corregirla. En el celular se le
+indica abrir Ristak en una computadora. Si la persona carece del permiso, el
+aviso indica que debe pedir ayuda a un administrador de su cuenta.
+
+El aviso de reconexión se deja de mostrar en cada instalación cuando el
+servidor confirma la recuperación posterior a su publicación. Una
+configuración guardada por sí sola no confirma una recuperación. Si sigue
+activo y la conexión vuelve a fallar, el aviso puede reaparecer. El retiro
+central lo quita de todas las instalaciones en sus siguientes consultas.
+
+El backend local consulta Installer con las credenciales de instalación
+existentes en `POST /api/license/urgent-notices`; las apps consultan el
+backend de su propia cuenta mediante `GET /api/urgent-notices` y posponen con
+`POST /api/urgent-notices/:id/snooze`. La entrega usa texto plano, destinos
+internos predefinidos y una consulta al entrar o volver al frente seguida de
+actualizaciones periódicas con la app abierta. Es un aviso dentro de Ristak,
+independiente de la campanita, los ajustes de notificaciones y los permisos
+push del dispositivo. Las instalaciones sin Installer no reciben estos
+avisos. No requiere un secreto nuevo.
+
 ## Datos y persistencia
 
 `backend/src/config/database.js` soporta SQLite local y PostgreSQL cuando existe

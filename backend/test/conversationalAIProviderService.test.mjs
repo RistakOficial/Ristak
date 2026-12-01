@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   CONVERSATIONAL_AI_PROVIDER_DEFINITIONS,
   connectConversationalAIProvider,
+  getConversationalAIRecoveryAt,
   getDefaultConversationalModelForProvider,
   normalizeConversationalAIProvider
 } from '../src/services/conversationalAIProviderService.js'
@@ -13,6 +14,7 @@ import { initializeMasterKey } from '../src/utils/encryption.js'
 import { isOpenAIConnected } from '../src/services/integrationConnectionStateService.js'
 import { getIntegrationCronState } from '../src/jobs/integrationCronRuntime.js'
 import { syncRegisteredIntegrationCronsForProvider } from '../src/jobs/integrationCronRegistry.js'
+import { runVersionedMigrations } from '../src/startup/runMigrations.js'
 
 async function getStoredAIAgentConfigRow() {
   return db.get('SELECT * FROM ai_agent_config WHERE id = 1').catch(() => null)
@@ -47,6 +49,7 @@ test('registro de proveedores conversacionales incluye Claude con compatibilidad
 })
 
 test('conectar OpenAI desde proveedores conversacionales guarda la credencial compartida del chatbot', async () => {
+  await runVersionedMigrations()
   const previousConfig = await getStoredAIAgentConfigRow()
   const originalFetch = globalThis.fetch
   const apiKey = 'sk-test-token-abcdefghijklmnopqrstuvwxyz'
@@ -82,11 +85,13 @@ test('conectar OpenAI desde proveedores conversacionales guarda la credencial co
 
     assert.equal(openAIProvider?.connected, true)
     assert.equal(await isOpenAIConnected(), true)
+    assert.ok(await getConversationalAIRecoveryAt())
     assert.ok(openAIProvider.modelCatalog.models.includes('gpt-6-astra'))
     assert.equal(getIntegrationCronState().find((entry) => entry.name === 'openai-model-catalog').active, true)
     await syncRegisteredIntegrationCronsForProvider('openai', { reason: 'test-repeat-connect' })
     await db.run('UPDATE ai_agent_config SET openai_api_key_encrypted = NULL WHERE id = 1')
     assert.equal(await isOpenAIConnected(), false)
+    assert.equal(await getConversationalAIRecoveryAt(), 0)
     await syncRegisteredIntegrationCronsForProvider('openai', { reason: 'test-disconnect' })
     assert.equal(getIntegrationCronState().find((entry) => entry.name === 'openai-model-catalog').active, false)
     assert.equal(openAIProvider?.defaultModel, 'gpt-5.6-luna')
@@ -100,6 +105,7 @@ test('conectar OpenAI desde proveedores conversacionales guarda la credencial co
   } finally {
     globalThis.fetch = originalFetch
     await restoreAIAgentConfigRow(previousConfig)
+    await db.run("DELETE FROM conversational_ai_provider_verifications WHERE provider_id = 'openai'")
     await syncRegisteredIntegrationCronsForProvider('openai', { reason: 'test-cleanup' })
   }
 })

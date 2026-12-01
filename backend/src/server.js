@@ -129,6 +129,7 @@ import automationsRoutes from './routes/automations.routes.js'
 import appointmentRemindersRoutes from './routes/appointmentReminders.routes.js'
 import pushRoutes from './routes/push.routes.js'
 import licenseRoutes from './routes/license.routes.js'
+import urgentNoticesRoutes from './routes/urgentNotices.routes.js'
 import centralBrokerRoutes from './routes/centralBroker.routes.js'
 import mdpProgramRoutes from './routes/mdpProgram.routes.js'
 import chatEventsRoutes from './routes/chatEvents.routes.js'
@@ -667,6 +668,7 @@ app.use('/api/calendars', requireFeature('appointments'), publicCalendarsRoutes)
 app.use('/api/calendars', requireFeature('appointments'), calendarsRoutes)
 app.use('/api/push', pushRoutes)
 app.use('/api/license', licenseRoutes)
+app.use('/api/urgent-notices', urgentNoticesRoutes)
 app.use('/api/mdp-program', requireAuth, requireFeature('mdp_program'), mdpProgramRoutes)
 app.use('/api/chat-events', chatEventsRoutes)
 app.use('/api/payment-events', requireAuth, requireFeature('payments'), paymentEventsRoutes)

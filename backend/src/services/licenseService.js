@@ -583,6 +583,10 @@ async function callLicenseServer(path, body = {}, {
   return data || {}
 }
 
+export async function fetchCentralUrgentNotices() {
+  return callLicenseServer('/api/license/urgent-notices', {}, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
+}
+
 /** Envía accesos con el correo transaccional central, independiente del módulo Correo. */
 export async function requestPortalUserInvitation({ invitationId, email, token } = {}) {
   try {

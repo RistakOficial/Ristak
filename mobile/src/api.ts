@@ -1,4 +1,5 @@
 import type { NotificationFilterCatalog, NotificationEventFilter } from '../../shared/notificationContactFilters';
+import type { UrgentNotice } from '../../shared/urgentNotices';
 import type {
   BankClabeAccount,
   CalendarEventItem,
@@ -396,6 +397,15 @@ export class RistakApiClient {
 
   getNotificationContactFilterCatalog() {
     return this.request<NotificationFilterCatalog>('/user-config/notification-filters/catalog');
+  }
+
+  async listUrgentNotices(signal: AbortSignal) {
+    const result = await this.request<{ notices?: UrgentNotice[] }>('/urgent-notices', { signal, expectJson: 'object' });
+    return result.notices ?? [];
+  }
+
+  snoozeUrgentNotice(id: string, signal: AbortSignal) {
+    return this.request(`/urgent-notices/${encodeURIComponent(id)}/snooze`, { method: 'POST', signal });
   }
 
   private async request<T>(path: string, options: RequestOptions = {}): Promise<T> {

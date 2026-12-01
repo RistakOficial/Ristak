@@ -1003,6 +1003,22 @@ se acepta como entrega. Si falla la comprobacion de contactos ocultos, la ruta
 durable reintenta; las llamadas best-effort conservan el fail-closed para no
 filtrar contenido sensible.
 
+### Avisos urgentes de Ristak
+
+`/movil`, Android e iOS comprueban los avisos urgentes de la cuenta al abrir
+una sesión, al volver a la aplicación y periódicamente mientras está en
+primer plano. Si la cuenta tiene avisos pendientes, aparece uno a la vez.
+**Recordarme después** comparte el plazo con la sesión de la misma persona
+en navegador u otro teléfono. Para una reconexión, el aviso indica abrir
+Ristak desde una computadora o acudir a un administrador de la cuenta si
+faltan permisos. Al confirmarse la recuperación o al retirar el aviso desde
+Installer, desaparece en la siguiente consulta.
+
+Los avisos urgentes aparecen dentro de la aplicación, sin depender de los
+permisos de notificaciones del teléfono. El flujo nativo requiere una
+versión de iOS o Android de Ristak que incluya esta función. Véase el
+[manual de avisos urgentes](./RISTAK_MASTER_MANUAL.md#avisos-urgentes-de-ristak).
+
 ### Filtros personales de notificaciones por contacto
 
 En Ajustes → Notificaciones → Avisos, `/movil`, Android e iOS muestran

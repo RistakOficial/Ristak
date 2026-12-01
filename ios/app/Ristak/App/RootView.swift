@@ -37,6 +37,7 @@ struct RootView: View {
 
             case .active:
                 MainShell()
+                    .modifier(UrgentNoticePresenter())
                     .transition(.opacity)
                     .accessibilityIdentifier("ristak-main-root")
                     .reportsRistakUIReady()

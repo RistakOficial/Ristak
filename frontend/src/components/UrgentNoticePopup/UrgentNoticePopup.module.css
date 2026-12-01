@@ -1,0 +1,35 @@
+.notice h2,
+.phoneNotice strong,
+.copy {
+  overflow-wrap: anywhere;
+}
+
+.copy {
+  display: grid;
+  gap: 12px;
+  color: var(--text-dim);
+  font-size: var(--font-size-base);
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.copy p {
+  margin: 0;
+}
+
+.notice [data-modal-footer] {
+  flex-wrap: wrap;
+}
+
+.phoneContent {
+  display: grid;
+  gap: 16px;
+}
+
+.phoneNotice strong {
+  white-space: normal;
+}
+
+.phoneContent .copy {
+  color: var(--phone-chat-text);
+}
