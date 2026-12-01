@@ -74,7 +74,7 @@ final class ChatOpeningCacheTests: XCTestCase {
     }
 
     @MainActor
-    func testThreadCannotOpenUsingTheCacheNamespaceOfAnEarlierSession() throws {
+    func testThreadCannotOpenUsingTheCacheNamespaceOfAnEarlierSession() async throws {
         let cache = RistakSnapshotCache.shared
         cache.reset()
         defer { cache.reset() }
@@ -82,11 +82,34 @@ final class ChatOpeningCacheTests: XCTestCase {
         cache.configure(namespace: "tenant-old.user-old")
         let oldNamespace = try XCTUnwrap(cache.namespaceToken())
         cache.configure(namespace: "tenant-new.user-new")
+        let currentNamespace = try XCTUnwrap(cache.namespaceToken())
+        let permit = try XCTUnwrap(ChatThreadSnapshotCache.beginWrite(
+            contactID: "thread",
+            ifCurrent: currentNamespace
+        ))
+        let message = ChatMessage(
+            id: "new-session-message",
+            contactId: "thread",
+            date: "2026-11-30T19:00:01.123Z",
+            direction: .inbound,
+            text: "Copia de la cuenta nueva",
+            channel: "whatsapp"
+        )
+        let stored = await ChatThreadSnapshotCache.savePrepared(
+            [message],
+            contactID: "thread",
+            flushToDisk: false,
+            using: permit
+        )
+        XCTAssertTrue(stored)
 
         let thread = ConversationViewModel(contactID: "thread", seedContact: nil) { _ in }
         thread.restoreThreadCache(ifCurrent: oldNamespace)
 
         XCTAssertTrue(thread.combinedMessages.isEmpty)
         XCTAssertFalse(thread.isShowingCachedData)
+
+        thread.restoreThreadCache(ifCurrent: currentNamespace)
+        XCTAssertEqual(thread.combinedMessages, [message])
     }
 }

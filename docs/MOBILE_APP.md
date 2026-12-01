@@ -1673,8 +1673,7 @@ conversación conservan también su función propia.
 
 La lista de chats nativa usa una interaccion simplificada respecto a `PhoneChat`:
 mantener presionada una fila abre `Mas acciones`. Android emite feedback háptico.
-La primera
-accion del sheet es `Seleccionar`, que activa seleccion multiple y debe quedarse
+La primera accion del sheet es `Seleccionar`, que activa seleccion multiple y debe quedarse
 activa al soltar/cerrar el sheet. Durante seleccion se ocultan los chips de filtro
 y el control compacto de seleccion reemplaza la fila de `Archivados`, con
 conteo, cancelar, `Seleccionar visibles` y `Mas
