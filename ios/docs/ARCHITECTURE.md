@@ -133,9 +133,11 @@ resultado viejo no puede hidratar, cachear ni ejecutar rollback sobre la cuenta
 que acaba de entrar.
 
 El arranque de Chats nunca espera ese contexto completo ni tapa el shell con un
-loader. El inbox pinta de inmediato su snapshot identificado y sale a red para
-revalidarlo; el hilo sale a red de inmediato y mantiene su snapshot oculto 350 ms,
-publicándolo sólo si la respuesta viva tarda o falla. En frio, inbox y directorio
+loader. El inbox y el hilo muestran de inmediato su snapshot identificado y
+lanzan la revalidación. El historial del contacto se actualiza con la primera
+página válida de mensajes, aunque todavía estén en vuelo los datos secundarios.
+Se indica que la información está guardada si falla la primera descarga
+del hilo. En frio, inbox y directorio
 se solapan mientras navegacion,
 buscador y chrome permanecen visibles. Numeros,
 labels, integraciones, flags y etiquetas llegan despues en una tarea satelite:
@@ -146,6 +148,14 @@ La tarea raíz de Chats usa como identidad el namespace de cuenta y el permiso d
 Chat. Si cualquiera termina de resolverse durante el montaje, SwiftUI cancela el
 intento incompleto y arranca el vigente automáticamente, aun sin snapshot; abrir
 la bandeja nunca debe depender de un pull-to-refresh manual.
+
+La navegación del iPhone conserva la identidad de la fila seleccionada, incluso
+cuando la fila viene de una búsqueda remota. Cada apertura monta un solo hilo.
+El scroll nativo ancla al final al abrir y conserva esa intención durante
+cambios de tamaño mientras el usuario siga los mensajes recientes. Un gesto
+hacia el historial, o un salto a un mensaje citado, suspende el seguimiento
+hasta que el usuario vuelva al final. Las páginas anteriores se solicitan de
+una en una y preservan el ancla si el usuario sigue consultando el historial.
 
 El registro push arranca en paralelo con `AppConfigStore` y se repite unicamente si al
 terminar cambio el filtro de calendarios.

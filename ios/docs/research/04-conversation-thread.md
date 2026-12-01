@@ -120,11 +120,15 @@ Cliente (RN, App.tsx:18860–18888; `/movil` PhoneChat.tsx:5706–5780):
   (comparación por referencia/JSON, App.tsx:18817–18840).
 - `/movil` (PhoneChat.tsx:9006–9021): reconciliación del hilo abierto cada **7 s** + al
   focus/visibilitychange; interval extra de 12 s solo si hay salientes con acuse pendiente.
-- `/movil`, Android e iOS conservan un snapshot acotado del hilo, pero la
+- `/movil` y Android conservan un snapshot acotado del hilo y la
   apertura es live-first: montan el hilo y disparan `/conversation` de inmediato,
   mantienen la copia local oculta 350 ms y sólo la revelan si la red tarda o
   falla. El fallback visible muestra «Mostrando información guardada»; una
   respuesta fresca previa evita por completo el flash del snapshot.
+- iOS muestra de inmediato el snapshot del contacto en la sesión activa y
+  revalida los mensajes en paralelo. El aviso aparece si falla la carga
+  inicial. La red principal confirma el estado del chat aunque aún estén en
+  vuelo los datos secundarios.
 - Reconciliación de mensajes optimistas (RN, App.tsx:22675–22712): un envío optimista con id
   `local-*`/`template-*`/`clabe-*`/`location-*` se elimina cuando llega la copia del servidor con
   mismo texto (o ambos con attachment) en ventana de ±4 min (`NATIVE_OPTIMISTIC_RECONCILE_WINDOW_MS`).

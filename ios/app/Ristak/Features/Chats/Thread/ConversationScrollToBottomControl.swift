@@ -31,7 +31,7 @@ struct ConversationBottomJumpState: Equatable {
 /// arrastrando o el ScrollView conserva inercia. Al deshabilitar el gesto por un
 /// instante, SwiftUI cancela el movimiento pendiente antes del primer salto.
 private struct ConversationScrollToBottomControl: ViewModifier {
-    @Binding var isNearBottom: Bool
+    let isVisible: Bool
     let onJumpStarted: () -> Void
     let scrollToBottom: () -> Void
 
@@ -43,7 +43,7 @@ private struct ConversationScrollToBottomControl: ViewModifier {
             .scrollDisabled(jumpState.locksUserScrolling)
             .overlay(alignment: .bottomTrailing) {
                 ConversationScrollToBottomButton(
-                    isVisible: !isNearBottom,
+                    isVisible: isVisible,
                     action: startJump
                 )
             }
@@ -79,7 +79,6 @@ private struct ConversationScrollToBottomControl: ViewModifier {
             }
 
             jumpState.finish(generation: generation)
-            isNearBottom = true
             jumpTask = nil
         }
     }
@@ -87,12 +86,12 @@ private struct ConversationScrollToBottomControl: ViewModifier {
 
 extension View {
     func conversationScrollToBottomControl(
-        isNearBottom: Binding<Bool>,
+        isVisible: Bool,
         onJumpStarted: @escaping () -> Void = {},
         scrollToBottom: @escaping () -> Void
     ) -> some View {
         modifier(ConversationScrollToBottomControl(
-            isNearBottom: isNearBottom,
+            isVisible: isVisible,
             onJumpStarted: onJumpStarted,
             scrollToBottom: scrollToBottom
         ))

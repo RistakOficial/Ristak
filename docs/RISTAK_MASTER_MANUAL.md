@@ -3944,9 +3944,11 @@ aviso `Mostrando informacion guardada` y la reemplaza silenciosamente con la
 respuesta viva. Una primera página `[]` contradictoria se confirma antes de
 retirar conversaciones visibles. En iOS, el bootstrap queda ligado al namespace
 de cuenta y al permiso de Chat: al resolverse cualquiera, SwiftUI reinicia la
-carga vigente, aun sin snapshot, en vez de esperar un pull-to-refresh. El hilo sí
-es live-first: solicita al servidor de inmediato, oculta su snapshot durante 350
-ms y sólo lo revela si la red tarda o falla. Numeros, labels,
+carga vigente, aun sin snapshot, en vez de esperar un pull-to-refresh. El hilo
+iOS también abre con los mensajes guardados del contacto en la cuenta activa.
+Solicita la página reciente de inmediato y la aplica sin esperar programados,
+actividad ni detalle de contacto. El aviso del historial guardado aparece si
+falló la primera descarga. Numeros, labels,
 integraciones, flags y etiquetas llegan despues en una tarea satelite que
 construye un snapshot puro y solo lo aplica si siguen coincidiendo task ID,
 namespace, generacion y sesion, y si no fue cancelada. Logout o cambio de cuenta
@@ -3960,6 +3962,10 @@ entra como fallback despues de la gracia, comparte ese mismo anclaje. No usa
 animación para corregir una posición intermedia. Al insertar mensajes antiguos
 arriba del hilo, la UI debe conservar la posición visible del usuario y nunca
 forzar scroll al último mensaje.
+En iOS, abrir o cerrar el teclado conserva el borde inferior mientras se siguen
+los mensajes recientes y respeta la posición de quien lee el historial.
+La bandeja conserva el contacto elegido desde una búsqueda, admite una sola
+apertura y delega el marcado como leído al hilo cuando el historial se confirma.
 En iOS, abrir o cerrar el teclado no reutiliza el ancla inicial como política de
 redimensionamiento: si el usuario estaba abajo, el hilo estabiliza el centinela
 inferior antes y después de la animación real de UIKit. Esto evita que el

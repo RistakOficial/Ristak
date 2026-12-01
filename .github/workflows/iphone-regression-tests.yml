@@ -38,7 +38,10 @@ jobs:
             -only-testing:RistakUITests/RistakUITests/testRealInboxStartsWithSearchDrawerVisible \
             -only-testing:RistakUITests/RistakUITests/testRealConversationOpensOnLatestCachedMessageOnFirstTap \
             -only-testing:RistakUITests/RistakUITests/testLastMessageStaysBesideComposerWhenKeyboardOpensAndCloses \
+            -only-testing:RistakUITests/RistakUITests/testKeyboardKeepsTheReaderInOlderMessages \
+            -only-testing:RistakUITests/RistakUITests/testReopeningConversationStartsAtLatestAfterReadingHistory \
             -only-testing:RistakUITests/RistakUITests/testScrollToBottomWinsWithOneTapWhileHistoryStillHasMomentum \
+            -only-testing:RistakUITests/RistakUITests/testNightChatMediaKeepsItsFrameWhileContentLoads \
             -resultBundlePath "$RUNNER_TEMP/iPhone.xcresult" | tee "$RUNNER_TEMP/xcodebuild.log"
 
       - uses: actions/upload-artifact@v4

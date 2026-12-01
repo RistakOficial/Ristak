@@ -313,9 +313,12 @@ su snapshot identificado y lanza la red en paralelo; no puede quedar vacía por 
 cancelación de una tarea inicial de SwiftUI. El bootstrap usa como identidad el
 namespace de cuenta y el permiso de Chat: si cualquiera termina de resolverse
 durante el montaje, SwiftUI cancela el intento incompleto y arranca el vigente
-automáticamente, incluso cuando todavía no existe snapshot. El hilo lanza la red
-inmediatamente y conserva su snapshot oculto durante 350 ms, revelándolo sólo si
-la respuesta viva tarda o falla. El directorio carga en paralelo. Numeros, labels,
+automáticamente, incluso cuando todavía no existe snapshot. El hilo abre con
+los mensajes guardados del contacto y de la cuenta activa, si están disponibles.
+La descarga principal arranca en paralelo y actualiza los mensajes apenas
+responde, aunque el contacto, los programados u otros datos secundarios todavía
+estén cargando. Si la primera descarga falla, el aviso de información guardada
+aparece sobre el historial sin mover las burbujas. El directorio carga en paralelo. Numeros, labels,
 integraciones, flags y etiquetas llegan despues en una
 tarea satelite cuyo snapshot puro solo puede aplicarse si siguen coincidiendo
 task ID, namespace, generacion y sesion, y si la tarea no fue cancelada.
@@ -577,6 +580,11 @@ autoridad sobre texto, perfil y contadores. Los refresh por SSE, polling o
 foreground usan `/api/contacts/chats?warmProfilePictures=false` y conservan los
 avatares ya hidratados; la precarga remota de fotos se reserva para arranque frio
 y paginacion para que no convierta cada tick en una consulta lenta.
+En iPhone, abrir una fila conserva el contacto elegido incluso desde una búsqueda
+remota. La bandeja admite una sola apertura y el hilo marca como leídos los
+mensajes después de confirmar su carga. Una búsqueda anterior no cambia los
+resultados ni el indicador de la búsqueda vigente. La lista conserva sus gestos
+nativos y la app omite la vibración en sus acciones de bandeja y conversación.
 El hilo iOS abre `/api/chat-events/stream` antes de esperar conversacion, journey,
 contacto y catalogos. Un evento recibido durante el bootstrap queda como nudge
 pendiente y dispara una sola reconciliacion REST coalescida al terminar la carga
@@ -1244,7 +1252,7 @@ pantalla y no deben auto-centrarse dejando chips cortados en los laterales. Las
 filas deben ser suficientemente altas para lectura tactil, con avatar grande y
 separadores/alineacion propios de la fila.
 
-La bandeja nativa usa swipe horizontal con el contrato compartido descrito
+La bandeja de Android usa swipe horizontal con el contrato compartido descrito
 arriba. Tocar una fila abre el chat; mantenerla presionada abre el sheet `Mas
 acciones` con feedback haptico. En ese sheet, `Seleccionar` debe ser la primera
 accion, antes de agendar, registrar pagos o cualquier otra herramienta. Al tocar
@@ -1664,7 +1672,8 @@ conversaciones y no sustituye ese botón. Los controles del agente dentro de una
 conversación conservan también su función propia.
 
 La lista de chats nativa usa una interaccion simplificada respecto a `PhoneChat`:
-mantener presionada una fila abre `Mas acciones` con feedback haptico. La primera
+mantener presionada una fila abre `Mas acciones`. Android emite feedback háptico.
+La primera
 accion del sheet es `Seleccionar`, que activa seleccion multiple y debe quedarse
 activa al soltar/cerrar el sheet. Durante seleccion se ocultan los chips de filtro
 y el control compacto de seleccion reemplaza la fila de `Archivados`, con
@@ -1882,11 +1891,12 @@ debe devolverlo forzosamente al ultimo mensaje.
 En iPhone y iPad, SwiftUI abre la conversación en su borde inferior, con
 el último mensaje junto al campo de escritura. El historial termina donde empieza
 el compositor, incluso cuando iOS coloca el buscador en la barra inferior.
-Al subir a leer, el gesto toma
-control de la posición. Solo un gesto hacia el historial habilita la carga de
-mensajes anteriores. Al abrir o cerrar el teclado se conserva el borde inferior
-si el usuario estaba allí. La animación del teclado y el botón para volver al
-último mensaje respetan la navegación posterior del usuario.
+El scroll conserva el borde inferior al cambiar la altura de las burbujas, el
+compositor o el teclado mientras se siguen los últimos mensajes. Al subir a
+leer, el gesto toma el control de la posición y volver al final vuelve a activar
+el seguimiento. Solo un gesto hacia el historial habilita la carga de mensajes
+anteriores. Se pide una página a la vez y se respeta la posición que el usuario
+eligió mientras esperaba.
 
 Al abrir un chat desde una notificación en iPhone, la conversación también se
 carga si la cuenta termina de identificarse después del toque. Una página vacía
@@ -1899,8 +1909,9 @@ conocer el tamaño de los mensajes y del área visible antes de fijar su posici�
 inicial. El primer arrastre entrega el control al usuario.
 La prueba manual de GitHub Actions `iPhone regression tests` ejecuta las
 pruebas unitarias y abre la bandeja y una conversación real en un simulador de
-iPhone. Comprueba la posición del último mensaje al abrir el chat con un toque,
-al mostrar y cerrar el teclado y al volver desde el historial con la flecha. Se puede ejecutar sin credenciales de una cuenta o de las tiendas.
+iPhone. Comprueba el anclaje al abrir y reabrir, el teclado al final y en el
+historial, el retorno con la flecha y la geometría de adjuntos. Se puede
+ejecutar sin credenciales de una cuenta o de las tiendas.
 
 Las fotos, videos, documentos, archivos y enlaces tocados desde el hilo o desde
 `Archivos del chat` no deben abrir Safari/Chrome en el primer tap: deben abrir el
@@ -1955,7 +1966,7 @@ contextual para adjuntos, ubicacion, notas de voz o SMS si el proveedor no lo
 soporta; en esos casos el usuario debe cancelar la respuesta activa antes de
 enviar ese tipo de contenido.
 
-Al dejar presionado un globo, la conversacion nativa debe disparar haptic y abrir
+En Android, dejar presionado un globo dispara feedback háptico y abre
 acciones estilo WhatsApp: el fondo se atenúa/vidria, el globo seleccionado se
 presenta centrado para dejar espacio, las reacciones quedan en una tira separada
 y las acciones aparecen como dropdown debajo del globo. La entrada debe sentirse
@@ -1963,6 +1974,7 @@ inmediata: el conjunto sube desde abajo hacia el centro y las reacciones hacen
 un bombeo corto. El globo enfocado debe contener todo su contenido, incluidos
 adjuntos, notas de voz, ubicacion, meta y reacciones, sin desbordar por los
 lados. No uses bottom sheet para acciones de mensaje.
+En iPhone y iPad, la pulsación larga usa el menú contextual nativo de Apple.
 
 Los globos nativos deben conservar el estilo de la app original y responder al
 modo claro/oscuro: inbound/outbound, programados, fallidos, audio, ubicacion y

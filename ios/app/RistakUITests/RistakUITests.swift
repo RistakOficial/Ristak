@@ -241,6 +241,42 @@ final class RistakUITests: XCTestCase {
         assertLatestMessageBesideComposer(in: app)
     }
 
+    func testKeyboardKeepsTheReaderInOlderMessages() {
+        let app = openRealCachedThread()
+        assertLatestMessageBesideComposer(in: app)
+
+        let history = app.scrollViews["ristak-conversation-history"].firstMatch
+        let bottom = element(in: app, identifier: "ristak-conversation-scroll-to-bottom")
+        history.swipeDown(velocity: .fast)
+        history.swipeDown(velocity: .fast)
+        XCTAssertTrue(bottom.waitForExistence(timeout: 5))
+
+        let draft = app.textFields["ristak-conversation-draft"].firstMatch
+        draft.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        XCTAssertTrue(bottom.exists, "Abrir el teclado debe respetar la lectura del historial.")
+
+        history.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55)).tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(bottom.exists, "Cerrar el teclado debe dejar visible la flecha.")
+    }
+
+    func testReopeningConversationStartsAtLatestAfterReadingHistory() {
+        let app = openRealCachedThread()
+        assertLatestMessageBesideComposer(in: app)
+
+        let history = app.scrollViews["ristak-conversation-history"].firstMatch
+        history.swipeDown(velocity: .fast)
+        XCTAssertTrue(element(in: app, identifier: "ristak-conversation-scroll-to-bottom").waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let open = element(in: app, identifier: "open-scroll-fixture")
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        open.tap()
+        assertLatestMessageBesideComposer(in: app)
+    }
+
     func testScrollToBottomWinsWithOneTapWhileHistoryStillHasMomentum() {
         let app = openRealCachedThread()
         let history = app.scrollViews["ristak-conversation-history"].firstMatch

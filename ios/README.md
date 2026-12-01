@@ -120,13 +120,13 @@ solo en capa flotante; copy en español.
   **No leído → Fijar/Desfijar**, con fijados arriba y estado local persistente,
   cache en disco para arranque en frío: el inbox pinta su snapshot identificado
   de inmediato y lo revalida en silencio; su bootstrap se reinicia al resolverse
-  la cuenta o el permiso de Chat, incluso sin snapshot. El hilo pide la red
-  primero, esconde su snapshot 350 ms y sólo lo muestra si la respuesta viva
-  tarda o falla;
+  la cuenta o el permiso de Chat, incluso sin snapshot. El hilo también muestra
+  de inmediato los mensajes recientes guardados de esa cuenta y ese contacto.
+  Los actualiza en segundo plano sin esperar datos adicionales del contacto;
   progreso real por etapas durante la
   primera conexión sin snapshot; si los contactos ya están listos pero la
   bandeja sufre timeout, abre en modo degradado y la reintenta silenciosamente
-  en vez de bloquear toda la app en 78 %. SSE + polling 20s, badge de no leídos.
+  en vez de bloquear toda la app en 78 %. SSE con sondeo de respaldo y badge de no leídos.
   El asistente personal y su fila fija fueron retirados; el Hub de agentes
   conversacionales permanece disponible y gestiona ahí la conexión de OpenAI.
   Conversación: todos los tipos de mensaje (texto, foto, video, nota de voz,
@@ -135,7 +135,7 @@ solo en capa flotante; copy en español.
   `~tachado~`, código/monospace, listas y citas), receipts, respuestas con
   swipe, reacciones por canal, mensajes programados
   (crear/editar/cancelar), info de mensaje, reintento de fallidos, carga de
-  historial hacia atrás, polling 7s + presencia (suprime push y marca leído).
+  historial hacia atrás y presencia (suprime push y marca leído).
   Los hitos de cita y pago viven en tarjetas centradas responsive, con borde
   semántico y detalle de hasta dos líneas; nunca crecen fuera de la ventana por
   nombres, horarios, conceptos o montos largos.
@@ -143,6 +143,9 @@ solo en capa flotante; copy en español.
   cancela el arrastre o la inercia que siga activa y vuelve al último mensaje con
   un solo toque; el anclaje se reafirma durante la materialización diferida del
   historial y después el control se oculta.
+  Al abrir o reabrir, la conversación muestra el último mensaje junto al
+  campo de escritura. El teclado y los mensajes nuevos respetan el punto de
+  lectura cuando alguien está revisando el historial.
   Las reacciones conservan su emoji aunque el mensaje objetivo esté fuera de la
   página cargada o la app arranque desde una caché anterior; los stickers se
   reconocen como imagen en vez de degradarse al texto genérico `Mensaje`.

@@ -1,6 +1,4 @@
-import Combine
 import SwiftUI
-import UIKit
 
 /// Pantalla de conversación (contrato cross-agente: el inbox navega aquí).
 ///
@@ -22,16 +20,18 @@ struct ConversationScreen: View {
     /// (no saltan a las pestañas de Calendarios/Pagos, User #2).
     @State private var showsScheduleForContact = false
     @State private var showsPaymentForContact = false
-    /// Invalida reposicionamientos tardíos de una animación anterior del teclado.
-    @State private var keyboardReanchorGeneration = 0
     // El borde sigue al último mensaje durante el primer layout, incluso si
     // SwiftUI todavía está calculando las alturas de las secciones.
     @State private var threadPosition = ScrollPosition(idType: String.self, edge: .bottom)
+    @State private var viewport = ConversationViewport()
+    @State private var isAtLatest = true
+    @State private var isReturningToLatest = false
     @State private var historyScrollIntent = ConversationHistoryScrollIntent()
     /// El historial sólo pagina al llegar aquí después de un gesto vertical
     /// real. Un relayout o una descarga de media nunca deben dispararlo.
     @State private var historyBoundaryIsNear = false
     @State private var conversationDragIsActive = false
+    @State private var acceptsHistoryAnchor = false
     @State private var pendingAppointmentConfirmationAction: AppointmentConfirmationAction?
 
     @Environment(AppConfigStore.self) private var appConfig
@@ -90,7 +90,6 @@ struct ConversationScreen: View {
                 presence.startViewing(contactID: viewModel.contactID)
             }
             .onDisappear {
-                keyboardReanchorGeneration &+= 1
                 historyScrollIntent.cancel()
                 viewModel.stopPolling()
                 presence.stopViewing()
@@ -241,10 +240,6 @@ struct ConversationScreen: View {
                 // una `Section` por día cuya cabecera es la píldora de fecha que
                 // flota arriba mientras te desplazas dentro de ese día.
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    if viewModel.isShowingCachedData {
-                        CacheRefreshPillRow()
-                            .padding(.vertical, RistakTheme.Spacing.xs)
-                    }
                     olderMessagesHeader
 
                     if viewModel.timeline.isEmpty {
@@ -275,14 +270,11 @@ struct ConversationScreen: View {
             .accessibilityIdentifier("ristak-conversation-history")
             .contentMargins(.bottom, 0, for: .scrollContent)
             .background { ChatWallpaperBackground() }
-            // El borde es una posición del scroll, disponible incluso si SwiftUI
-            // todavía no ha materializado la última burbuja. El gesto del usuario
-            // reemplaza esa posición cuando decide leer el historial.
             .scrollPosition($threadPosition)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            // Cuando el historial es más corto que el viewport, el aire sobrante
-            // va ARRIBA. El último globo queda pegado al composer, no flotando en
-            // medio de la pantalla.
+            // SwiftUI conserva el borde al medir burbujas o cambiar el viewport
+            // (teclado, compositor, barras) mientras el usuario sigue el final.
+            .defaultScrollAnchor(viewport.followsLatest ? .bottom : nil, for: .sizeChanges)
             .defaultScrollAnchor(.bottom, for: .alignment)
             // El teclado se cierra al arrastrar el hilo…
             .scrollDismissesKeyboard(.interactively)
@@ -298,72 +290,83 @@ struct ConversationScreen: View {
                         guard abs(value.translation.height) > abs(value.translation.width),
                               !conversationDragIsActive else { return }
                         conversationDragIsActive = true
-                        keyboardReanchorGeneration &+= 1
+                        if value.translation.height < 0 { acceptsHistoryAnchor = false }
                         historyScrollIntent.beginDrag(towardHistory: value.translation.height > 0)
-                        if historyBoundaryIsNear, historyScrollIntent.consume() {
-                            viewModel.loadOlderIfNeeded()
-                        }
+                        requestOlderMessagesAtBoundary()
                     }
                     .onEnded { _ in
                         conversationDragIsActive = false
                     }
             )
-            .onScrollPhaseChange { _, phase in
-                if phase == .idle { historyScrollIntent.cancel() }
+            .onScrollPhaseChange { _, phase, context in
+                if phase == .interacting {
+                    isReturningToLatest = false
+                    viewport.beginUserScroll()
+                    viewModel.isNearBottom = false
+                } else if phase == .idle {
+                    conversationDragIsActive = false
+                    historyScrollIntent.cancel()
+                    let wasScrolling = viewport.userIsScrolling
+                    viewport.endUserScroll(distanceFromBottom: Self.distanceFromBottom(context.geometry))
+                    viewModel.isNearBottom = viewport.followsLatest
+                    if wasScrolling && viewport.followsLatest {
+                        acceptsHistoryAnchor = false
+                        threadPosition.scrollTo(edge: .bottom)
+                    }
+                }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.visibleRect.maxY >= geometry.contentSize.height - 140
-            } action: { _, isNearBottom in
-                viewModel.isNearBottom = isNearBottom
+                ConversationViewport.isAtLatest(distanceFromBottom: Self.distanceFromBottom(geometry))
+            } action: { _, isAtLatest in
+                self.isAtLatest = isAtLatest
+                if isAtLatest { isReturningToLatest = false }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentOffset.y <= 140
+                geometry.contentOffset.y + geometry.contentInsets.top <= 140
             } action: { _, isNearHistoryBoundary in
                 historyBoundaryIsNear = isNearHistoryBoundary
-                if isNearHistoryBoundary,
-                   historyScrollIntent.consume() {
-                    viewModel.loadOlderIfNeeded()
-                }
+                requestOlderMessagesAtBoundary()
             }
             .refreshable {
                 await viewModel.refreshSilently()
             }
+            .overlay(alignment: .top) {
+                if viewModel.isShowingCachedData && viewModel.loadErrorMessage != nil {
+                    CacheRefreshPillRow()
+                        .padding(.vertical, RistakTheme.Spacing.xs)
+                        .allowsHitTesting(false)
+                }
+            }
             .conversationScrollToBottomControl(
-                isNearBottom: Binding(
-                    get: { viewModel.isNearBottom },
-                    set: { viewModel.isNearBottom = $0 }
-                ),
-                onJumpStarted: prepareForManualJump,
+                isVisible: !isAtLatest && (!viewport.followsLatest || isReturningToLatest),
+                onJumpStarted: {
+                    prepareForJump(followLatest: true)
+                    isReturningToLatest = true
+                },
                 scrollToBottom: {
                     threadPosition.scrollTo(edge: .bottom)
                 }
             )
             .onChange(of: viewModel.scrollToBottomSignal) { _, _ in
-                guard !conversationDragIsActive else { return }
-                if threadPosition.edge != .bottom {
-                    withAnimation(.snappy(duration: 0.25)) {
-                        threadPosition.scrollTo(edge: .bottom)
-                    }
-                }
+                guard !viewport.userIsScrolling, !conversationDragIsActive else { return }
+                prepareForJump(followLatest: true)
+                threadPosition.scrollTo(edge: .bottom)
             }
             .onChange(of: viewModel.pendingScrollAnchorID) { _, anchorID in
                 guard let anchorID else { return }
-                proxy.scrollTo(anchorID, anchor: .top)
+                if acceptsHistoryAnchor && !viewport.followsLatest {
+                    proxy.scrollTo(anchorID, anchor: .top)
+                }
+                acceptsHistoryAnchor = false
                 viewModel.pendingScrollAnchorID = nil
             }
             .onChange(of: quoteScrollTargetID) { _, targetID in
                 guard let targetID else { return }
-                prepareForManualJump()
+                prepareForJump(followLatest: false)
                 withAnimation(.snappy(duration: 0.3)) {
                     proxy.scrollTo(targetID, anchor: .center)
                 }
                 quoteScrollTargetID = nil
-            }
-            // `willChangeFrame` cubre abrir, cerrar, QuickType y cambios de
-            // teclado. Capturamos el estado ANTES del relayout y estabilizamos el
-            // fondo al principio y al terminar la animación del teclado.
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
-                stabilizeForKeyboardTransition(notification)
             }
             // La cascada necesita el ORDEN de mensajes (solo mensajes, sin días ni
             // markers) para saber cuál audio encadenar al terminar el actual.
@@ -374,31 +377,22 @@ struct ConversationScreen: View {
         }
     }
 
-    /// Invalida cualquier salto de teclado pendiente y la intención de paginar.
-    private func prepareForManualJump() {
-        historyScrollIntent.cancel()
-        keyboardReanchorGeneration &+= 1
+    private static func distanceFromBottom(_ geometry: ScrollGeometry) -> CGFloat {
+        geometry.contentSize.height - geometry.visibleRect.maxY
     }
 
-    /// Conserva visible el final si el usuario estaba abajo antes de que el
-    /// teclado cambiara el viewport. El segundo salto ocurre después de la
-    /// duración reportada por UIKit: ahí el `LazyVStack` ya conoce su geometría
-    /// definitiva y no puede quedarse apuntando a un hueco sin materializar.
-    private func stabilizeForKeyboardTransition(_ notification: Notification) {
-        guard viewModel.isNearBottom, !conversationDragIsActive else { return }
-        keyboardReanchorGeneration &+= 1
-        let generation = keyboardReanchorGeneration
-        let duration = (notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+    private func requestOlderMessagesAtBoundary() {
+        guard historyBoundaryIsNear, historyScrollIntent.consume() else { return }
+        acceptsHistoryAnchor = true
+        viewModel.loadOlderIfNeeded()
+    }
 
-        threadPosition.scrollTo(edge: .bottom)
-        DispatchQueue.main.async {
-            guard generation == keyboardReanchorGeneration else { return }
-            threadPosition.scrollTo(edge: .bottom)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, duration) + 0.05) {
-            guard generation == keyboardReanchorGeneration else { return }
-            threadPosition.scrollTo(edge: .bottom)
-        }
+    private func prepareForJump(followLatest: Bool) {
+        isReturningToLatest = false
+        historyScrollIntent.cancel()
+        acceptsHistoryAnchor = false
+        viewport.jump(followLatest: followLatest)
+        viewModel.isNearBottom = followLatest
     }
 
     // MARK: - Agrupación por día (cabeceras pegajosas)

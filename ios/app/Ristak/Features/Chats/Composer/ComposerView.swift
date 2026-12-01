@@ -18,7 +18,6 @@ struct ComposerView: View {
     @State private var isPhotoPickerPresented = false
     @State private var isCameraPresented = false
     @State private var isFileImporterPresented = false
-    @State private var sendPulse = false
 
     /// Tipos aceptados por el picker (PDF/Office/TXT/CSV/XML/ZIP).
     private static let documentContentTypes: [UTType] = {
@@ -456,7 +455,6 @@ struct ComposerView: View {
         let hasContent = viewModel.canSendDraft
         Button {
             if hasContent {
-                sendPulse.toggle()
                 viewModel.sendCurrentDraft()
             } else {
                 viewModel.toggleVoiceRecording()
@@ -478,7 +476,6 @@ struct ComposerView: View {
         }
         .buttonStyle(.plain)
         .disabled(viewModel.isSending || viewModel.isPreparingAttachments)
-        .sensoryFeedback(.impact(weight: .medium), trigger: sendPulse)
         .accessibilityLabel(hasContent ? "Enviar" : (viewModel.voiceRecorder.isRecording ? "Detener grabación" : "Grabar nota de voz"))
     }
 
@@ -578,7 +575,6 @@ private struct RecordingComposerBar: View {
     let recorder: VoiceRecorderController
     let onStop: () -> Void
 
-    @State private var stopPulse = false
 
     var body: some View {
         HStack(spacing: RistakTheme.Spacing.sm) {
@@ -622,7 +618,6 @@ private struct RecordingComposerBar: View {
 
             // STOP — extremo derecho: termina y pasa al preview.
             Button {
-                stopPulse.toggle()
                 onStop()
             } label: {
                 Image(systemName: "stop.fill")
@@ -633,7 +628,6 @@ private struct RecordingComposerBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .sensoryFeedback(.impact(weight: .medium), trigger: stopPulse)
             .accessibilityLabel("Detener grabación")
         }
         .padding(.horizontal, RistakTheme.Spacing.md)

@@ -2,6 +2,37 @@ import XCTest
 @testable import Ristak
 
 final class ConversationOpeningAndBackgroundTests: XCTestCase {
+    func testOpeningFollowsLatestEvenBeforeTheFirstLayoutSettles() {
+        var viewport = ConversationViewport()
+        viewport.endUserScroll(distanceFromBottom: 180)
+        XCTAssertTrue(viewport.followsLatest)
+    }
+
+    func testReadingHistoryDoesNotResumeFollowingOnAnUnrelatedLayoutChange() {
+        var viewport = ConversationViewport()
+        viewport.beginUserScroll()
+        XCTAssertFalse(viewport.followsLatest)
+        viewport.endUserScroll(distanceFromBottom: 42)
+        viewport.endUserScroll(distanceFromBottom: 0)
+        XCTAssertFalse(viewport.followsLatest)
+
+        viewport.beginUserScroll()
+        viewport.endUserScroll(distanceFromBottom: 3)
+        XCTAssertTrue(viewport.followsLatest)
+    }
+
+    func testExplicitJumpsOverrideThePreviousScrollGesture() {
+        var viewport = ConversationViewport()
+        viewport.beginUserScroll()
+        viewport.jump(followLatest: true)
+        viewport.endUserScroll(distanceFromBottom: 180)
+        XCTAssertTrue(viewport.followsLatest)
+
+        viewport.jump(followLatest: false)
+        viewport.endUserScroll(distanceFromBottom: 0)
+        XCTAssertFalse(viewport.followsLatest)
+    }
+
     func testBottomJumpKeepsInteractionLockedUntilItsOwnGenerationFinishes() {
         var state = ConversationBottomJumpState()
 

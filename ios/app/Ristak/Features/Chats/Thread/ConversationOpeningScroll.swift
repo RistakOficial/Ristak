@@ -1,5 +1,32 @@
 import Foundation
 
+/// Seguir el final es una decisión del usuario. Las medidas intermedias del
+/// layout (teclado, barra superior o burbujas aún sin medir) no la cambian.
+struct ConversationViewport {
+    private(set) var followsLatest = true
+    private(set) var userIsScrolling = false
+
+    mutating func beginUserScroll() {
+        userIsScrolling = true
+        followsLatest = false
+    }
+
+    mutating func endUserScroll(distanceFromBottom: CGFloat) {
+        guard userIsScrolling else { return }
+        userIsScrolling = false
+        followsLatest = Self.isAtLatest(distanceFromBottom: distanceFromBottom)
+    }
+
+    mutating func jump(followLatest: Bool) {
+        userIsScrolling = false
+        followsLatest = followLatest
+    }
+
+    static func isAtLatest(distanceFromBottom: CGFloat) -> Bool {
+        distanceFromBottom <= 8
+    }
+}
+
 /// Una página anterior requiere un arrastre hacia el historial. La geometría
 /// puede cambiar al abrir el teclado o reemplazar la copia guardada sin que el
 /// usuario haya pedido desplazarse.
