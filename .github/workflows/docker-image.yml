@@ -90,7 +90,7 @@ jobs:
         run: node --test --test-concurrency=1 backend/test/notificationContactFilters.test.mjs backend/test/notificationContactFiltersPostgres.test.mjs
 
       - name: Verificar recuperación de contenido WhatsApp y mensajes sin duplicados
-        run: node --test --test-concurrency=1 backend/test/whatsappMetaDirectMessages.test.mjs backend/test/whatsappQrInboundMedia.test.mjs backend/test/chatInboundMessageContent.test.mjs
+        run: node --test --test-concurrency=1 backend/test/whatsappMetaDirectMessages.test.mjs backend/test/whatsappQrInboundMedia.test.mjs backend/test/whatsappQrReconnect.test.mjs backend/test/chatInboundMessageContent.test.mjs
 
       - name: Verificar MCP y visor de adjuntos con PDF y Canvas reales
         run: node --test --test-concurrency=1 backend/test/oauthMcpControlPlane.test.mjs backend/test/mcp*.test.mjs backend/test/outboundMediaReference.test.mjs backend/test/whatsappDocumentMediaReference.test.mjs

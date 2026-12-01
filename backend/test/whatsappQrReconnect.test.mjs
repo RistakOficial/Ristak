@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { setTimeout as delay } from 'node:timers/promises'
 import { randomUUID } from 'node:crypto'
 import { db, setAppConfig } from '../src/config/database.js'
 import {
@@ -296,9 +297,7 @@ test('WhatsApp QR recupera una revisión Web obsoleta después de un 405 y reint
       }
     })
 
-    while (sockets.length < 2) {
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
+    await waitForSecondSocket(sockets)
 
     assert.equal(fetchCalls, 1)
     assert.deepEqual(sockets[1].options.version, RECOVERED_FAKE_WA_WEB_VERSION)
@@ -313,75 +312,70 @@ test('WhatsApp QR recupera una revisión Web obsoleta después de un 405 y reint
   })
 })
 
-test('WhatsApp QR no adopta una revisión 405 de otra familia de protocolo', async () => {
-  const sockets = []
-  let fetchCalls = 0
+async function waitForSecondSocket(sockets) {
+  for (let attempt = 0; attempt < 200 && sockets.length < 2; attempt++) {
+    await delay(10)
+  }
+  assert.equal(sockets.length, 2)
+}
 
-  await withQrFixture({ status: 'connected' }, async () => {
-    setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets, {
-      defaultVersion: STALE_FAKE_WA_WEB_VERSION,
-      fetchLatestBaileysVersion: async () => {
-        fetchCalls += 1
-        return { version: [3, 1000, 1], isLatest: true }
-      }
-    }))
-    setWhatsAppQrReconnectDelayForTest(0)
+const versionRejected = {
+  connection: 'close',
+  lastDisconnect: { error: { message: 'Connection Failure', output: { statusCode: 405 } } }
+}
 
-    const result = await resumeWhatsAppQrSessions({ source: 'test' })
-    assert.equal(result.resumed, 1)
-
-    await sockets[0].emit('connection.update', {
-      connection: 'close',
-      lastDisconnect: {
-        error: {
-          message: 'Connection Failure',
-          output: { statusCode: 405 }
+for (const isLatest of [true, false]) {
+  test(`WhatsApp QR consulta WhatsApp Web si Baileys repite la revisión rechazada (isLatest=${isLatest})`, async () => {
+    const sockets = []
+    const sources = []
+    await withQrFixture({ status: 'connected' }, async ({ phoneNumberId }) => {
+      setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets, {
+        defaultVersion: STALE_FAKE_WA_WEB_VERSION,
+        fetchLatestBaileysVersion: async () => {
+          sources.push('baileys')
+          return { version: STALE_FAKE_WA_WEB_VERSION, isLatest }
+        },
+        fetchLatestWaWebVersion: async () => {
+          sources.push('whatsapp')
+          return { version: RECOVERED_FAKE_WA_WEB_VERSION, isLatest: true }
         }
-      }
+      }))
+      setWhatsAppQrReconnectDelayForTest(60_000)
+      await resumeWhatsAppQrSessions()
+      await sockets[0].emit('connection.update', versionRejected)
+      await waitForSecondSocket(sockets)
+      assert.deepEqual(sources, ['baileys', 'whatsapp'])
+      assert.deepEqual(sockets[1].options.version, RECOVERED_FAKE_WA_WEB_VERSION)
+      await sockets[1].emit('connection.update', { qr: 'qr-de-prueba' })
+      const row = await db.get('SELECT status, qr_code_data_url FROM whatsapp_qr_sessions WHERE phone_number_id = ?', [phoneNumberId])
+      assert.equal(row.status, 'qr_pending')
+      assert.match(row.qr_code_data_url, /^data:image\/png;base64,/)
     })
-
-    while (sockets.length < 2) {
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
-
-    assert.equal(fetchCalls, 1)
-    assert.equal(Object.hasOwn(sockets[1].options, 'version'), false)
   })
-})
+}
 
-test('WhatsApp QR conserva la versión integrada si falla la consulta posterior al 405', async () => {
+test('WhatsApp QR muestra el 405 si ninguna fuente da una revisión compatible y conserva el auth al reintentar', async () => {
   const sockets = []
-  let fetchCalls = 0
-
-  await withQrFixture({ status: 'connected' }, async () => {
+  await withQrFixture({ status: 'connected' }, async ({ phoneNumberId }) => {
     setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets, {
-      defaultVersion: STALE_FAKE_WA_WEB_VERSION,
-      fetchLatestBaileysVersion: async () => {
-        fetchCalls += 1
-        throw new Error('WhatsApp Web no disponible')
-      }
+      fetchLatestBaileysVersion: async () => { throw new Error('Fuente no disponible') },
+      fetchLatestWaWebVersion: async () => ({ version: [3, 1000, 1], isLatest: true }),
+      authRegistered: false
     }))
-    setWhatsAppQrReconnectDelayForTest(0)
+    await resumeWhatsAppQrSessions()
+    await sockets[0].emit('connection.update', versionRejected)
+    const row = await db.get('SELECT status, last_error, qr_code_data_url FROM whatsapp_qr_sessions WHERE phone_number_id = ?', [phoneNumberId])
+    assert.equal(row.status, 'disconnected_405')
+    assert.match(row.last_error, /405/)
+    assert.equal(row.qr_code_data_url, null)
+    assert.equal((await resumeWhatsAppQrSessions()).resumed, 0)
+    assert.equal(sockets.length, 1)
 
-    const result = await resumeWhatsAppQrSessions({ source: 'test' })
-    assert.equal(result.resumed, 1)
-
-    await sockets[0].emit('connection.update', {
-      connection: 'close',
-      lastDisconnect: {
-        error: {
-          message: 'Connection Failure',
-          output: { statusCode: 405 }
-        }
-      }
-    })
-
-    while (sockets.length < 2) {
-      await new Promise(resolve => setTimeout(resolve, 5))
-    }
-
-    assert.equal(fetchCalls, 1)
-    assert.equal(Object.hasOwn(sockets[1].options, 'version'), false)
+    const retry = startWhatsAppQrConnection({ phoneNumberId, acceptedRisk: true })
+    await waitForSecondSocket(sockets)
+    assert.equal(sockets[1].options.auth.creds.registered, true)
+    await sockets[1].emit('connection.update', versionRejected)
+    assert.equal((await retry).status, 'disconnected_405')
   })
 })
 

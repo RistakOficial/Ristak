@@ -90,7 +90,7 @@ let reconnectDelayOverrideForTest = null
 let inboundRecoveryDelayOverrideForTest = null
 let recoveredWhatsAppWebVersion = null
 let whatsAppWebVersionRecoveryPromise = null
-let lastWhatsAppWebVersionRecoveryAt = 0
+const webVersionSourceAttempts = new Map()
 const connectionOpenListeners = new Set()
 
 // Cache de mensajes enviados para responder reintentos de descifrado
@@ -227,102 +227,48 @@ async function withWhatsAppWebVersionRecoveryTimeout(promise) {
   }
 }
 
-async function recoverWhatsAppWebVersionAfterRejection(baileys = {}, currentVersion = null) {
-  if (getWhatsAppWebVersionOverride()) {
-    return { useRecoveredVersion: false, reason: 'manual_override' }
-  }
-
-  const bundledVersion = getBundledWhatsAppWebVersion(baileys)
-  const activeVersion = normalizeWhatsAppWebVersion(currentVersion) || bundledVersion
-  if (!bundledVersion || !activeVersion) {
-    return { useRecoveredVersion: false, reason: 'missing_bundled_version' }
-  }
-
-  if (
-    recoveredWhatsAppWebVersion &&
-    isNewerWhatsAppWebVersion(recoveredWhatsAppWebVersion, activeVersion)
-  ) {
-    return {
-      useRecoveredVersion: true,
-      changed: false,
-      version: recoveredWhatsAppWebVersion,
-      reason: 'cached_recovery'
-    }
-  }
-
-  const fetchLatestVersion = baileys.fetchLatestBaileysVersion || baileys.fetchLatestWaWebVersion
-  if (typeof fetchLatestVersion !== 'function') {
-    return { useRecoveredVersion: false, reason: 'fetch_unavailable' }
-  }
-
-  if (whatsAppWebVersionRecoveryPromise) {
-    const recovery = await whatsAppWebVersionRecoveryPromise
-    if (
-      recovery?.useRecoveredVersion &&
-      !isNewerWhatsAppWebVersion(recovery.version, activeVersion)
-    ) {
-      return { useRecoveredVersion: false, reason: 'already_current' }
-    }
-    return recovery
-  }
-
-  const now = Date.now()
-  if (
-    lastWhatsAppWebVersionRecoveryAt &&
-    now - lastWhatsAppWebVersionRecoveryAt < WHATSAPP_WEB_VERSION_RECOVERY_COOLDOWN_MS
-  ) {
-    return { useRecoveredVersion: false, reason: 'cooldown' }
-  }
-  lastWhatsAppWebVersionRecoveryAt = now
-
-  whatsAppWebVersionRecoveryPromise = (async () => {
+async function findNewerWhatsAppWebVersion(baileys, activeVersion) {
+  // La revisión publicada por Baileys tiene prioridad. Si WhatsApp ya la
+  // rechazó, su propia revisión Web puede haber avanzado dentro del mismo protocolo.
+  const sources = [
+    ['Baileys', baileys.fetchLatestBaileysVersion],
+    ['WhatsApp Web', baileys.fetchLatestWaWebVersion]
+  ]
+  for (const [source, fetchVersion] of sources) {
+    if (typeof fetchVersion !== 'function') continue
+    const now = Date.now()
+    const lastAttempt = webVersionSourceAttempts.get(source)
+    if (lastAttempt && now - lastAttempt < WHATSAPP_WEB_VERSION_RECOVERY_COOLDOWN_MS) continue
+    webVersionSourceAttempts.set(source, now)
     try {
-      const abortOptions = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? { signal: AbortSignal.timeout(WHATSAPP_WEB_VERSION_RECOVERY_TIMEOUT_MS) }
-        : undefined
       const result = await withWhatsAppWebVersionRecoveryTimeout(
-        Promise.resolve(fetchLatestVersion(abortOptions))
+        fetchVersion({ signal: AbortSignal.timeout(WHATSAPP_WEB_VERSION_RECOVERY_TIMEOUT_MS) })
       )
       const candidate = normalizeWhatsAppWebVersion(result?.version)
+      if (result?.isLatest === false || !isNewerWhatsAppWebVersion(candidate, activeVersion)) continue
 
-      if (!candidate) {
-        logger.warn('[WhatsApp QR] WhatsApp rechazó la revisión Web con 405, pero Baileys no devolvió una revisión válida; se conserva la versión integrada')
-        return { useRecoveredVersion: false, reason: 'invalid_candidate' }
-      }
-
-      if (!sameWhatsAppWebProtocolFamily(candidate, bundledVersion)) {
-        logger.warn(
-          `[WhatsApp QR] Se rechazó la revisión Web ${formatWhatsAppWebVersion(candidate)} porque no pertenece a la familia compatible ${bundledVersion[0]}.${bundledVersion[1]}`
-        )
-        return { useRecoveredVersion: false, reason: 'incompatible_family' }
-      }
-
-      if (!isNewerWhatsAppWebVersion(candidate, activeVersion)) {
-        logger.warn(
-          `[WhatsApp QR] WhatsApp rechazó la revisión Web ${formatWhatsAppWebVersion(activeVersion)} con 405, pero no se encontró una revisión compatible más nueva`
-        )
-        return { useRecoveredVersion: false, reason: 'not_newer' }
-      }
-
+      logger.info(`[WhatsApp QR] Tras el 405 se adoptó la revisión Web ${formatWhatsAppWebVersion(candidate)} de ${source}`)
       recoveredWhatsAppWebVersion = candidate
-      logger.warn(
-        `[WhatsApp QR] WhatsApp rechazó la revisión Web ${formatWhatsAppWebVersion(activeVersion)} con 405; se adoptó temporalmente ${formatWhatsAppWebVersion(candidate)} para recuperar las sesiones`
-      )
-      return {
-        useRecoveredVersion: true,
-        changed: true,
-        version: candidate,
-        reason: 'live_recovery'
-      }
+      return candidate
     } catch (error) {
-      logger.warn(`[WhatsApp QR] No se pudo recuperar una revisión Web compatible después del 405: ${error.message}`)
-      return { useRecoveredVersion: false, reason: 'fetch_failed' }
-    } finally {
-      whatsAppWebVersionRecoveryPromise = null
+      logger.warn(`[WhatsApp QR] No se pudo consultar la revisión de ${source}: ${error.message}`)
     }
-  })()
+  }
+  return null
+}
 
-  return whatsAppWebVersionRecoveryPromise
+async function recoverWhatsAppWebVersionAfterRejection(baileys, currentVersion) {
+  if (getWhatsAppWebVersionOverride()) return false
+  const bundledVersion = getBundledWhatsAppWebVersion(baileys)
+  const activeVersion = normalizeWhatsAppWebVersion(currentVersion) || bundledVersion
+  if (!sameWhatsAppWebProtocolFamily(activeVersion, bundledVersion)) return false
+  if (isNewerWhatsAppWebVersion(recoveredWhatsAppWebVersion, activeVersion)) return true
+
+  if (!whatsAppWebVersionRecoveryPromise) {
+    whatsAppWebVersionRecoveryPromise = findNewerWhatsAppWebVersion(baileys, activeVersion)
+      .finally(() => { whatsAppWebVersionRecoveryPromise = null })
+  }
+  return isNewerWhatsAppWebVersion(await whatsAppWebVersionRecoveryPromise, activeVersion)
 }
 
 function nowIso() {
@@ -1745,6 +1691,7 @@ function getReconnectDelayMs(statusCode, lastError = '', reconnectAttempt = 0, D
 
 function requiresExplicitQrRepair(session = {}) {
   const status = cleanString(session?.status).toLowerCase()
+  if (status === 'disconnected_405') return false
   return status === QR_REPAIR_REQUIRED_STATUS ||
     status === 'qr_error' ||
     status === 'disconnected' ||
@@ -1954,7 +1901,7 @@ export function resetWhatsAppQrServiceForTest() {
   inboundRecoveryDelayOverrideForTest = null
   recoveredWhatsAppWebVersion = null
   whatsAppWebVersionRecoveryPromise = null
-  lastWhatsAppWebVersionRecoveryAt = 0
+  webVersionSourceAttempts.clear()
   qrRecentMessageAcks.clear()
   qrRistakOutboundIds.clear()
   qrSentMessageCache.clear()
@@ -2994,9 +2941,8 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
       const badSession = isBadSessionDisconnect(statusCode, DisconnectReason)
       const connectionReplaced = isConnectionReplacedDisconnect(statusCode, lastError, DisconnectReason)
       const restartRequired = isRestartRequiredDisconnect(statusCode, lastError, DisconnectReason)
-      const webVersionRecovery = Number(statusCode) === WHATSAPP_WEB_VERSION_REJECTED_STATUS
-        ? await recoverWhatsAppWebVersionAfterRejection(baileys, socketWebVersion)
-        : null
+      const versionRejected = Number(statusCode) === WHATSAPP_WEB_VERSION_REJECTED_STATUS
+      const recoveredVersion = versionRejected && await recoverWhatsAppWebVersionAfterRejection(baileys, socketWebVersion)
 
       // La consulta de recuperación puede tardar unos segundos. Si mientras
       // tanto el usuario desconectó/regeneró el QR o nació otro socket, este
@@ -3007,7 +2953,23 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
         return
       }
 
-      if (webVersionRecovery?.useRecoveredVersion) {
+      if (versionRejected && !recoveredVersion) {
+        const message = getWhatsAppWebVersionOverride()
+          ? 'WhatsApp rechazó la versión Web fijada manualmente (405). Revisa la versión configurada antes de reintentar.'
+          : 'WhatsApp rechazó la versión Web (405). No se encontró otra compatible para conectar. Vuelve a intentarlo en unos minutos.'
+        await upsertSession(phone, {
+          status,
+          qrCode: null,
+          qrCodeDataUrl: null,
+          lastError: message,
+          lastDisconnectedAt: nowIso()
+        })
+        closeLiveSession(phone.id)
+        rejectCurrentOpen(new Error(message))
+        return
+      }
+
+      if (recoveredVersion) {
         currentReconnectAttempt = 0
       }
 
@@ -3100,7 +3062,7 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
       // a la vez reintentan sincronizadas y WhatsApp las rechaza en rafaga.
       // El 440/connectionReplaced tambien reconecta solo, pero arranca con un
       // poco mas de aire para no pelearse con un proceso viejo durante deploys.
-      const reconnectDelay = webVersionRecovery?.useRecoveredVersion
+      const reconnectDelay = recoveredVersion
         ? 0
         : getReconnectDelayMs(statusCode, lastError, currentReconnectAttempt, DisconnectReason)
       const reconnectReason = connectionReplaced ? 'sesión reemplazada' : (statusCode || lastError || 'cierre')
@@ -3171,7 +3133,7 @@ async function waitForSessionReady(phoneNumberId, timeoutMs = 6000) {
 
   while (Date.now() - startedAt < timeoutMs) {
     const row = await getSessionRow(phoneNumberId)
-    if (['qr_pending', 'connected', 'number_mismatch', 'restarting', 'reconnecting'].includes(row?.status)) {
+    if (['qr_pending', 'connected', 'number_mismatch', 'restarting', 'reconnecting', 'disconnected_405'].includes(row?.status)) {
       return row
     }
     await new Promise(resolve => setTimeout(resolve, 350))
@@ -4064,6 +4026,10 @@ export async function resumeWhatsAppQrSessions({ source = 'watchdog' } = {}) {
     const status = cleanString(row.status).toLowerCase()
     const resumable = QR_RESUMABLE_STATUSES.has(status) || status.startsWith('disconnected_')
     if (!resumable) continue
+    if (status === 'disconnected_405' && source !== 'boot') {
+      const lastRejection = parseStoredUtcDateTime(row.last_disconnected_at)
+      if (lastRejection && Date.now() - lastRejection.toMillis() < WHATSAPP_WEB_VERSION_RECOVERY_COOLDOWN_MS) continue
+    }
     if (liveSessions.has(phoneNumberId)) continue
     if (!(await hasSavedAuthState(phoneNumberId))) continue
 

@@ -773,13 +773,14 @@ La revisión de WhatsApp Web usa por defecto la versión compatible incluida en 
 versión fijada de Baileys. Ristak no consulta ni fuerza la revisión más nueva en
 cada socket, porque eso puede adelantar el protocolo a los protobufs instalados.
 La excepción automática es un cierre `405` durante el handshake: ese código
-indica que WhatsApp rechazó la revisión cliente. Ristak consulta entonces una
-sola revisión compartida entre los `405` concurrentes del proceso, con timeout y
-cooldown, y sólo la adopta en memoria cuando conserva la misma familia
-`major.secondary` y aumenta la revisión final. La sesión que recibió el `405`
-reintenta de inmediato con presupuesto limpio; otros sockets sanos no se
-reinician. Una respuesta inválida, una familia distinta, un downgrade o un fallo
-de red conserva la versión integrada. `WHATSAPP_WEB_VERSION` mantiene prioridad
+puede indicar que WhatsApp rechazó la revisión cliente. Ristak consulta primero
+la revisión publicada por Baileys. Si no obtiene una revisión vigente, posterior
+y de la misma familia `major.secondary`, consulta la de WhatsApp Web. Las
+sesiones comparten la consulta en curso, con timeout y cooldown por fuente. Si
+hay candidata, se adopta en memoria y se reintenta de inmediato sin interrumpir
+otros sockets sanos. Si ninguna sirve, el modal muestra el error 405 con la
+opción de reintentar. Tanto el reintento manual como la reanudación automática de
+sesiones guardadas conservan las credenciales. `WHATSAPP_WEB_VERSION` mantiene prioridad
 como override manual de emergencia y desactiva esta recuperación automática;
 no se requiere ningún secret, cron ni configuración nueva para el flujo normal.
 
