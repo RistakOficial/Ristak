@@ -15,29 +15,34 @@ import UIKit
 struct ChatRemoteImage: View {
     let url: URL
     var contentMode: ContentMode = .fill
+    var animates = false
+    var fallbackImage: UIImage?
+    var onLoad: (() -> Void)?
 
-    @State private var image: UIImage?
-    @State private var failed = false
-
-    init(url: URL, contentMode: ContentMode = .fill) {
-        self.url = url
-        self.contentMode = contentMode
-        // Pintado síncrono desde memoria: si ya está cacheada, sin spinner ni flash
-        // aunque la fila recicle al hacer scroll.
-        _image = State(initialValue: RistakImageLoader.shared.cachedImage(for: url))
+    private struct Request: Equatable {
+        let url: URL
+        let animates: Bool
     }
 
+    @State private var loaded: (request: Request, image: UIImage)?
+
     var body: some View {
+        let request = Request(url: url, animates: animates)
+        let loader = RistakImageLoader.shared
+        let cached = animates ? loader.cachedAnimatedImage(for: url) : loader.cachedImage(for: url)
+        let image = (loaded?.request == request ? loaded?.image : nil) ?? cached ?? fallbackImage
+
         Group {
             if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-            } else if failed {
-                ZStack {
-                    RistakTheme.controlRest
-                    Image(systemName: "photo")
-                        .foregroundStyle(RistakTheme.textMute)
+                if animates {
+                    ChatAnimatedImage(
+                        image: image,
+                        contentMode: contentMode == .fit ? .scaleAspectFit : .scaleAspectFill
+                    )
+                } else {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
                 }
             } else {
                 ZStack {
@@ -47,21 +52,18 @@ struct ChatRemoteImage: View {
                 }
             }
         }
-        .task(id: url) {
-            // Ya la tenemos en memoria (sembrada o de una carga previa): reporta el
-            // tamaño y no vuelvas a descargar.
-            if let cached = RistakImageLoader.shared.cachedImage(for: url) {
-                if image !== cached { image = cached }
-                failed = false
-                return
-            }
-            if image != nil { image = nil }
-            failed = false
-            if let loaded = await RistakImageLoader.shared.imageIfAvailable(for: url) {
-                image = loaded
+        .task(id: request) {
+            let image: UIImage?
+            if request.animates {
+                image = await loader.animatedImageIfAvailable(for: request.url)
             } else {
-                failed = true
+                image = await loader.imageIfAvailable(for: request.url)
             }
+            guard let image, !Task.isCancelled else { return }
+            if loaded?.request != request {
+                loaded = (request, image)
+            }
+            onLoad?()
         }
     }
 }
@@ -156,11 +158,15 @@ struct ImageAttachmentView: View {
 
     @State private var showsViewer = false
     @State private var localImage: UIImage?
-    @State private var animatedRemoteImage: UIImage?
+    @State private var loadedRemoteURL: URL?
 
     private var remoteURL: URL? {
         guard let raw = attachment.url, let url = URL(string: raw) else { return nil }
         return url
+    }
+
+    private var hasCurrentRemoteImage: Bool {
+        remoteURL != nil && loadedRemoteURL == remoteURL
     }
 
     var body: some View {
@@ -175,7 +181,7 @@ struct ImageAttachmentView: View {
                 if remoteURL != nil || localImage != nil { showsViewer = true }
             }
             .task(id: localPreviewTaskID) {
-                guard localImage == nil else { return }
+                guard localImage == nil, !hasCurrentRemoteImage else { return }
                 let previewData = attachment.localPreviewData
                 let dataURL = attachment.dataUrl
                 guard previewData != nil || dataURL != nil else { return }
@@ -200,19 +206,8 @@ struct ImageAttachmentView: View {
                     if shouldAnimate { return image }
                     return image.preparingForDisplay() ?? image
                 }.value
-                guard let image = decoded, !Task.isCancelled else { return }
+                guard let image = decoded, !Task.isCancelled, !hasCurrentRemoteImage else { return }
                 localImage = image
-            }
-            .task(id: animatedRemoteTaskID) {
-                guard prefersAnimation, localImage == nil, let remoteURL else {
-                    animatedRemoteImage = nil
-                    return
-                }
-                if let cached = RistakImageLoader.shared.cachedAnimatedImage(for: remoteURL) {
-                    animatedRemoteImage = cached
-                    return
-                }
-                animatedRemoteImage = await RistakImageLoader.shared.animatedImageIfAvailable(for: remoteURL)
             }
             .fullScreenCover(isPresented: $showsViewer) {
                 FullScreenImageViewer(remoteURL: remoteURL, localImage: localImage)
@@ -227,17 +222,24 @@ struct ImageAttachmentView: View {
         return attachment.dataUrl ?? ""
     }
 
-    private var animatedRemoteTaskID: String {
-        prefersAnimation ? "animated:\(attachment.url ?? "")" : "static"
-    }
-
     private var prefersAnimation: Bool {
         attachment.isGif || isSticker
     }
 
     @ViewBuilder
     private var content: some View {
-        if let localImage {
+        if let remoteURL {
+            ChatRemoteImage(
+                url: remoteURL,
+                contentMode: isSticker ? .fit : .fill,
+                animates: prefersAnimation,
+                fallbackImage: localImage,
+                onLoad: {
+                    if loadedRemoteURL != remoteURL { loadedRemoteURL = remoteURL }
+                    if localImage != nil { localImage = nil }
+                }
+            )
+        } else if let localImage {
             if prefersAnimation {
                 ChatAnimatedImage(
                     image: localImage,
@@ -247,16 +249,6 @@ struct ImageAttachmentView: View {
                 Image(uiImage: localImage)
                     .resizable()
                     .aspectRatio(contentMode: isSticker ? .fit : .fill)
-            }
-        } else if let remoteURL {
-            ZStack {
-                ChatRemoteImage(url: remoteURL, contentMode: isSticker ? .fit : .fill)
-                if let animatedRemoteImage {
-                    ChatAnimatedImage(
-                        image: animatedRemoteImage,
-                        contentMode: isSticker ? .scaleAspectFit : .scaleAspectFill
-                    )
-                }
             }
         } else {
             unavailablePlaceholder
@@ -295,17 +287,24 @@ struct FullScreenImageViewer: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
+    @State private var loadFinished = false
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
 
     var body: some View {
+        let preview = localImage ?? remoteURL.flatMap { url in
+            RistakImageLoader.shared.cachedImage(for: url)
+                ?? RistakImageLoader.shared.cachedAnimatedImage(for: url)
+        }
+        let displayedImage = image ?? preview
+
         NavigationStack {
             GeometryReader { proxy in
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    if let image {
+                    if let image = displayedImage {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
@@ -325,6 +324,9 @@ struct FullScreenImageViewer: View {
                                     lastOffset = offset
                                 }
                             }
+                    } else if loadFinished {
+                        Label("No se pudo abrir la foto", systemImage: "photo")
+                            .foregroundStyle(.white)
                     } else {
                         ProgressView()
                             .tint(.white)
@@ -340,7 +342,7 @@ struct FullScreenImageViewer: View {
                     }
                     .accessibilityLabel("Cerrar")
                 }
-                if let image {
+                if let image = displayedImage {
                     ToolbarItem(placement: .primaryAction) {
                         ShareLink(item: Image(uiImage: image), preview: SharePreview("Foto", image: Image(uiImage: image))) {
                             Image(systemName: "square.and.arrow.up")
@@ -352,12 +354,13 @@ struct FullScreenImageViewer: View {
             .toolbarColorScheme(.dark, for: .navigationBar)
         }
         .task {
-            if let localImage {
-                image = localImage
-            } else if let remoteURL {
-                // Visor con zoom: resolución NATIVA (no la miniatura reducida).
-                image = await RistakImageLoader.shared.fullImageIfAvailable(for: remoteURL)
+            if let remoteURL {
+                // Mantiene el preview visible mientras carga la resolución del zoom.
+                let loaded = await RistakImageLoader.shared.fullImageIfAvailable(for: remoteURL)
+                guard !Task.isCancelled else { return }
+                image = loaded
             }
+            loadFinished = true
         }
     }
 
@@ -400,12 +403,17 @@ struct VideoAttachmentView: View {
     let attachment: ChatAttachment
 
     @State private var showsPlayer = false
-    @State private var thumbnail: UIImage?
-    @State private var measuredDurationMs: Double?
+    @State private var loadedPreview: (url: URL, value: ChatVideoPreview)?
 
     private var videoURL: URL? {
         guard let raw = attachment.url else { return nil }
         return URL(string: raw)
+    }
+
+    private var preview: ChatVideoPreview? {
+        guard let videoURL else { return nil }
+        if let loadedPreview, loadedPreview.url == videoURL { return loadedPreview.value }
+        return ChatVideoPreviewLoader.shared.cachedPreview(for: videoURL)
     }
 
     var body: some View {
@@ -415,7 +423,7 @@ struct VideoAttachmentView: View {
             ZStack {
                 Color.black
 
-                if let thumbnail {
+                if let thumbnail = preview?.image {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .scaledToFill()
@@ -467,7 +475,9 @@ struct VideoAttachmentView: View {
         .disabled(videoURL == nil)
         .task(id: videoURL) {
             guard let videoURL else { return }
-            await loadPreview(from: videoURL)
+            let preview = await ChatVideoPreviewLoader.shared.preview(for: videoURL)
+            guard !Task.isCancelled else { return }
+            loadedPreview = (videoURL, preview)
         }
         .sheet(isPresented: $showsPlayer) {
             if let videoURL {
@@ -479,39 +489,55 @@ struct VideoAttachmentView: View {
     }
 
     private var durationLabel: String {
-        let milliseconds = attachment.durationMs ?? measuredDurationMs ?? 0
+        let milliseconds = attachment.durationMs ?? preview?.durationMs ?? 0
         guard milliseconds > 0 else { return "--:--" }
         return BusinessFormatters.audioDuration(milliseconds: milliseconds)
     }
-
-    private func loadPreview(from url: URL) async {
-        let preview = await ChatVideoPreviewLoader.shared.preview(for: url)
-        guard !Task.isCancelled else { return }
-        if attachment.durationMs == nil {
-            measuredDurationMs = preview.durationMs
-        }
-        thumbnail = preview.image
-    }
 }
 
-/// AVFoundation y la preparación del bitmap corren en el actor, nunca en el
-/// hilo principal que está desplazando el chat. También evita regenerar la misma
-/// miniatura cuando SwiftUI recicla una fila.
-private struct ChatVideoPreview: @unchecked Sendable {
+/// Cada URL comparte una generación de miniatura. Los fallos transitorios no
+/// entran en caché, para que el próximo montaje pueda recuperar el video.
+private final class ChatVideoPreview: @unchecked Sendable {
     let image: UIImage?
     let durationMs: Double?
+
+    init(image: UIImage?, durationMs: Double?) {
+        self.image = image
+        self.durationMs = durationMs
+    }
 }
 
 private actor ChatVideoPreviewLoader {
     static let shared = ChatVideoPreviewLoader()
 
-    private var cache: [String: ChatVideoPreview] = [:]
-    private let maximumEntryCount = 80
+    private nonisolated(unsafe) let cache = NSCache<NSURL, ChatVideoPreview>()
+    private var inFlight: [URL: Task<ChatVideoPreview, Never>] = [:]
+
+    init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 32 * 1024 * 1024
+    }
+
+    nonisolated func cachedPreview(for url: URL) -> ChatVideoPreview? {
+        cache.object(forKey: url as NSURL)
+    }
 
     func preview(for url: URL) async -> ChatVideoPreview {
-        let key = url.absoluteString
-        if let cached = cache[key] { return cached }
+        if let cached = cachedPreview(for: url) { return cached }
+        if let task = inFlight[url] { return await task.value }
 
+        let task = Task { await Self.preparePreview(for: url) }
+        inFlight[url] = task
+        defer { inFlight[url] = nil }
+
+        let preview = await task.value
+        if let bitmap = preview.image?.cgImage {
+            cache.setObject(preview, forKey: url as NSURL, cost: bitmap.bytesPerRow * bitmap.height)
+        }
+        return preview
+    }
+
+    private static func preparePreview(for url: URL) async -> ChatVideoPreview {
         let asset = AVURLAsset(url: url)
         var durationMs: Double?
         if let duration = try? await asset.load(.duration),
@@ -535,12 +561,7 @@ private actor ChatVideoPreviewLoader {
             image = nil
         }
 
-        let preview = ChatVideoPreview(image: image, durationMs: durationMs)
-        if cache.count >= maximumEntryCount, let oldestKey = cache.keys.first {
-            cache.removeValue(forKey: oldestKey)
-        }
-        cache[key] = preview
-        return preview
+        return ChatVideoPreview(image: image, durationMs: durationMs)
     }
 }
 
@@ -581,6 +602,7 @@ struct AudioMessageView: View {
     var isScrubbing: Binding<Bool> = .constant(false)
 
     @State private var controller = AudioPlaybackController()
+    @GestureState private var isScrubberActive = false
     /// Coordinador de cascada inyectado por el hilo (opcional: fuera del hilo la
     /// vista sigue funcionando como reproductor aislado).
     @Environment(AudioCascadeCoordinator.self) private var cascade: AudioCascadeCoordinator?
@@ -619,8 +641,12 @@ struct AudioMessageView: View {
         .frame(minWidth: 214, alignment: .leading)
         .onAppear { registerWithCascade() }
         .onDisappear {
+            isScrubbing.wrappedValue = false
             controller.stop()
             cascade?.unregister(id: messageID)
+        }
+        .onChange(of: audioURL) { _, _ in
+            registerWithCascade()
         }
         // Fin natural del audio → la cascada decide si encadena el siguiente.
         .onChange(of: controller.finishedTick) { _, _ in
@@ -687,19 +713,31 @@ struct AudioMessageView: View {
             }
             .frame(height: proxy.size.height, alignment: .center)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
+            .simultaneousGesture(
+                SpatialTapGesture().onEnded { value in
+                    seek(to: Double(max(0, min(1, (value.location.x - startCenter) / travel))))
+                }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10)
+                    .updating($isScrubberActive) { value, active, _ in
+                        active = abs(value.translation.width) > abs(value.translation.height) * 1.4
+                    }
                     .onChanged { value in
+                        guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else {
+                            return
+                        }
                         isScrubbing.wrappedValue = true
-                        // Mapea el dedo dentro del mismo recorrido visual que usa
-                        // la ruedita, incluyendo la holgura de los extremos.
-                        let localX = value.location.x - startCenter
-                        seek(to: Double(max(0, min(1, localX / travel))))
+                        // La posición del dedo usa el mismo recorrido visual que la ruedita.
+                        seek(to: Double(max(0, min(1, (value.location.x - startCenter) / travel))))
                     }
                     .onEnded { _ in
                         isScrubbing.wrappedValue = false
                     }
             )
+            .onChange(of: isScrubberActive) { _, active in
+                if !active { isScrubbing.wrappedValue = false }
+            }
         }
         .frame(height: 26)
         // Clearance real: la pista se separa `knobRadius` de sus vecinos para que
@@ -722,7 +760,6 @@ struct AudioMessageView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: controller.rateLabel)
         .accessibilityLabel("Cambiar velocidad del audio. Actual \(controller.rateLabel)")
     }
 
@@ -1002,9 +1039,16 @@ final class AudioPlaybackController {
 struct DocumentAttachmentView: View {
     let attachment: ChatAttachment
 
-    @State private var isDownloading = false
+    private struct Download: Equatable {
+        let source: URL
+        let destination: URL
+    }
+
+    @State private var download: Download?
     @State private var previewURL: URL?
     @State private var downloadFailed = false
+
+    private var isDownloading: Bool { download != nil }
 
     var body: some View {
         Button {
@@ -1043,6 +1087,15 @@ struct DocumentAttachmentView: View {
         .disabled(attachment.url == nil || isDownloading)
         .opacity(attachment.url == nil ? 0.55 : 1)
         .quickLookPreview($previewURL)
+        .task(id: download) {
+            guard let download else { return }
+            await prepareDocument(download)
+        }
+        .onChange(of: attachment.url) { _, _ in
+            download = nil
+            downloadFailed = false
+        }
+        .onDisappear { download = nil }
     }
 
     private var subtitle: String {
@@ -1066,24 +1119,38 @@ struct DocumentAttachmentView: View {
         // Reusa la copia ya descargada (mismo doc → misma ruta determinística):
         // reabrir un PDF/archivo lo muestra al instante, sin spinner ni volver a
         // bajar datos.
-        let filename = attachment.name ?? url.lastPathComponent
+        let filename = (attachment.name ?? url.lastPathComponent)
+            .split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            .last ?? "Documento"
         let target = FileManager.default.temporaryDirectory
-            .appendingPathComponent("chat-doc-\(abs(raw.hashValue))-\(filename)")
+            .appendingPathComponent("chat-doc-\(UInt(bitPattern: url.hashValue))-\(filename)")
         if FileManager.default.fileExists(atPath: target.path) {
             previewURL = target
             return
         }
-        isDownloading = true
         downloadFailed = false
-        Task {
-            defer { isDownloading = false }
-            do {
-                let (data, _) = try await URLSession.shared.data(from: url)
-                try data.write(to: target)
-                previewURL = target
-            } catch {
-                downloadFailed = true
+        download = Download(source: url, destination: target)
+    }
+
+    private func prepareDocument(_ request: Download) async {
+        defer {
+            if !Task.isCancelled, download == request { download = nil }
+        }
+        do {
+            let (tempURL, response) = try await URLSession.shared.download(from: request.source)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            try Task.checkCancellation()
+            guard download == request else { return }
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
             }
+            if !FileManager.default.fileExists(atPath: request.destination.path) {
+                try FileManager.default.moveItem(at: tempURL, to: request.destination)
+            }
+            previewURL = request.destination
+        } catch {
+            guard !Task.isCancelled, download == request else { return }
+            downloadFailed = true
         }
     }
 
