@@ -108,9 +108,6 @@ struct InboxScreen: View {
                 CameraShareSheet(viewModel: shareVM)
                     .presentationDetents([.large])
             }
-            .sensoryFeedback(.selection, trigger: viewModel.selectionHapticTick)
-            .sensoryFeedback(.impact(weight: .medium), trigger: viewModel.impactHapticTick)
-            .sensoryFeedback(.success, trigger: viewModel.successHapticTick)
             .alert("Aviso", isPresented: transientAlertBinding) {
                 Button("Entendido", role: .cancel) {}
             } message: {
@@ -128,23 +125,24 @@ struct InboxScreen: View {
 
     @ViewBuilder
     private var content: some View {
+        let rows = viewModel.displayRows
         // La lista (con su `.searchable`) SIEMPRE está montada: nada de loader a
         // pantalla completa que oculte el buscador. El único estado que sí
         // reemplaza la pantalla es «Sin acceso» (permiso denegado, sin datos).
-        if viewModel.isAccessDenied, viewModel.displayRows.isEmpty {
+        if viewModel.isAccessDenied, rows.isEmpty {
             RistakEmptyState(
                 icon: "lock",
                 title: "Sin acceso",
                 message: "No tienes acceso a esta sección."
             )
         } else {
-            inboxList
+            inboxList(rows: rows)
         }
     }
 
     // MARK: - Lista
 
-    private var inboxList: some View {
+    private func inboxList(rows: [ChatContact]) -> some View {
         List {
             if viewModel.isSelecting {
                 ChatSelectionPanel(
@@ -184,7 +182,7 @@ struct InboxScreen: View {
                     .ristakRowSeparator()
             }
 
-            ForEach(viewModel.displayRows) { contact in
+            ForEach(rows) { contact in
                 chatRow(contact)
             }
 
@@ -221,8 +219,8 @@ struct InboxScreen: View {
 
             if viewModel.isSearchActive {
                 // Contactos del servidor no cacheados + estado de la búsqueda.
-                searchResults
-            } else if viewModel.displayRows.isEmpty {
+                searchResults(matching: rows)
+            } else if rows.isEmpty {
                 defaultEmptyContent
                     .listRowSeparator(.hidden)
             }
@@ -243,8 +241,8 @@ struct InboxScreen: View {
     /// Fila de chat extraída a función para no reventar el type-checker del List
     /// (la fila + overlay + modificadores es demasiado para inferir inline).
     /// Tap + long-press vía UIKit (`RowGestureOverlay`): tap abre el chat;
-    /// long-press (0.3s, tolerante) dispara haptic + «Más acciones» AL INSTANTE
-    /// (el `.onLongPressGesture` de SwiftUI se sentía lentísimo en un List).
+    /// mantener pulsado abre «Más acciones», incluso con el gesto de scroll
+    /// nativo activo en la lista.
     private func chatRow(_ contact: ChatContact) -> some View {
         ChatRowView(
             contact: contact,
@@ -264,6 +262,8 @@ struct InboxScreen: View {
                 onLongPress: { handleLongPress(contact) }
             )
         }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { handleTap(contact) }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if !viewModel.isSelecting {
                 Button {
@@ -330,7 +330,6 @@ struct InboxScreen: View {
 
     private func presentMoreActions(for contact: ChatContact) {
         guard !viewModel.isSelecting else { return }
-        viewModel.triggerImpactHaptic()
         activeSheet = .more(contact)
     }
 
@@ -439,10 +438,11 @@ struct InboxScreen: View {
     /// (buscando / sin conexión / sin resultados). Las coincidencias locales ya
     /// se pintaron arriba como filas normales (`displayRows`), al instante.
     @ViewBuilder
-    private var searchResults: some View {
-        if !viewModel.suggestionRows.isEmpty {
+    private func searchResults(matching localRows: [ChatContact]) -> some View {
+        let suggestions = viewModel.suggestionRows(excluding: localRows)
+        if !suggestions.isEmpty {
             Section {
-                ForEach(viewModel.suggestionRows) { contact in
+                ForEach(suggestions) { contact in
                     suggestionRow(contact)
                         .ristakRowSeparator()
                 }
@@ -453,7 +453,7 @@ struct InboxScreen: View {
             }
         }
 
-        if viewModel.displayRows.isEmpty, viewModel.suggestionRows.isEmpty {
+        if localRows.isEmpty, suggestions.isEmpty {
             searchStatusContent
                 .listRowSeparator(.hidden)
         }
@@ -492,7 +492,15 @@ struct InboxScreen: View {
     /// llega la primera página; si la carga falla y no hay datos, error inline.
     @ViewBuilder
     private var defaultEmptyContent: some View {
-        if viewModel.archivedViewActive {
+        if let error = viewModel.loadErrorMessage {
+            RistakErrorState(message: error) {
+                Task { await viewModel.refreshNow() }
+            }
+            .frame(minHeight: 280)
+        } else if !viewModel.hasResolvedInboxPage {
+            // Keep the search and title visible while the cold list loads.
+            Color.clear.frame(height: 1)
+        } else if viewModel.archivedViewActive {
             RistakEmptyState(
                 icon: "archivebox",
                 title: "No hay nada archivado",
@@ -512,14 +520,6 @@ struct InboxScreen: View {
                 title: "No hay chats en este filtro",
                 message: "Cambia el filtro o busca un contacto para iniciar una conversación."
             )
-            .frame(minHeight: 280)
-        } else if viewModel.isInitialLoading {
-            // Primer arranque sin caché: chrome visible, en silencio (sin loader).
-            Color.clear.frame(height: 1)
-        } else if let error = viewModel.loadErrorMessage {
-            RistakErrorState(message: error) {
-                Task { await viewModel.refreshNow() }
-            }
             .frame(minHeight: 280)
         } else {
             VStack(spacing: RistakTheme.Spacing.md) {
@@ -586,7 +586,10 @@ struct InboxScreen: View {
             }
         }
         .contentShape(Rectangle())
-        .onTapGesture { onOpenChat(contact) }
+        .onTapGesture {
+            viewModel.registerNavigationSeed(contact)
+            onOpenChat(contact)
+        }
     }
 
     // MARK: - Sheets

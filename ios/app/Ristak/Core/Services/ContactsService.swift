@@ -115,12 +115,16 @@ struct ContactsService: Sendable {
         try await client.post("/contacts", body: request)
     }
 
-    /// `GET /api/contacts/search?q=` — máx 20, rankeados; sin `q` el backend
-    /// regresa `[]`. Misma forma que `ChatContact` sin campos `lastMessage*`.
+    /// Directorio ligero para complementar la búsqueda local de la bandeja.
+    /// Devuelve hasta 20 contactos y conserva el número que hizo match.
     func searchContacts(query: String) async throws -> [ChatContact] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
-        return try await client.get("/contacts/search", query: ["q": trimmed])
+        return try await client.get("/contacts/search", query: [
+            "q": trimmed,
+            "picker": "true",
+            "limit": "20",
+        ])
     }
 
     /// Directorio mínimo para selectores de Nuevo chat / Citas / Pagos.
