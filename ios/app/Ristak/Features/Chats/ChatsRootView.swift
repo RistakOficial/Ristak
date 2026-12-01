@@ -36,7 +36,7 @@ struct ChatsRootView: View {
     }
 
     enum ChatsRoute: Hashable {
-        case conversation(contactID: String)
+        case conversation(contactID: String, namespace: String?)
     }
 
     var body: some View {
@@ -48,7 +48,7 @@ struct ChatsRootView: View {
                 consumeChatDeepLink()
             }
             .onChange(of: shell.pendingChatContactID) { _, contactID in
-                guard let contactID else { return }
+                guard let contactID, access.canRead(module: .chat) else { return }
                 shell.pendingChatContactID = nil
                 openConversation(contactID: contactID, resetStack: true)
             }
@@ -66,13 +66,29 @@ struct ChatsRootView: View {
                 // Compacto (iPhone): un hilo abierto TAPA la bandeja → suspende su
                 // realtime (evita SSE duplicado + re-bajar la bandeja detrás). En
                 // iPad (regular) el sidebar sigue visible: nunca se suspende.
-                guard horizontalSizeClass == .compact else { return }
+                guard horizontalSizeClass != .regular, access.canRead(module: .chat) else { return }
                 viewModel.setCoveredByThread(!newPath.isEmpty)
             }
             .onChange(of: horizontalSizeClass) { _, newClass in
                 // Rotación/multitarea: al pasar a regular la bandeja vuelve a estar
                 // visible, así que se destapa aunque el stack siga con un hilo.
-                viewModel.setCoveredByThread(newClass == .compact && !path.isEmpty)
+                guard access.canRead(module: .chat) else { return }
+                if newClass == .regular, let route = path.last {
+                    detailRoute = route
+                    path = []
+                } else if newClass != .regular, let route = detailRoute {
+                    path = [route]
+                    detailRoute = nil
+                }
+                viewModel.setCoveredByThread(newClass != .regular && !path.isEmpty)
+            }
+            .onChange(of: bootstrapIdentity) { previous, current in
+                // Un push puede abrir antes de que se resuelva la primera cuenta.
+                // Si ya conocíamos otra cuenta, su ruta deja de ser válida.
+                if !current.canReadChat || (previous.namespace != nil && previous.namespace != current.namespace) {
+                    path = []
+                    detailRoute = nil
+                }
             }
     }
 
@@ -125,12 +141,16 @@ struct ChatsRootView: View {
     }
 
     private func bootstrap() async {
-        guard access.canRead(module: .chat) else { return }
+        guard access.canRead(module: .chat) else {
+            viewModel.stopRealtime()
+            return
+        }
         let namespace = ChatAccountNamespace.make(
             baseURL: session.baseURL,
             userID: session.user?.id
         )
         viewModel.configure(appConfig: appConfig, shell: shell, namespace: namespace)
+        viewModel.setCoveredByThread(horizontalSizeClass != .regular && !path.isEmpty)
         viewModel.startRealtime()
 
         consumeChatDeepLink()
@@ -156,7 +176,8 @@ struct ChatsRootView: View {
     /// Consume SOLO deep links de chat; el resto de destinos los navega el
     /// shell/las otras secciones.
     private func consumeChatDeepLink() {
-        guard case .chat(let contactID) = router.pendingDeepLink else { return }
+        guard access.canRead(module: .chat),
+              case .chat(let contactID) = router.pendingDeepLink else { return }
         _ = router.consumePendingDeepLink()
         shell.navigate(to: .chats)
         if let contactID, !contactID.isEmpty {
@@ -167,19 +188,21 @@ struct ChatsRootView: View {
     // MARK: - Navegación
 
     private func openConversation(contactID: String, resetStack: Bool = false) {
-        viewModel.markOpened(contactID: contactID)
-        let route = ChatsRoute.conversation(contactID: contactID)
+        guard access.canRead(module: .chat), !contactID.isEmpty else { return }
+        let route = ChatsRoute.conversation(contactID: contactID, namespace: bootstrapIdentity.namespace)
         if horizontalSizeClass == .regular {
+            guard detailRoute != route else { return }
             detailRoute = route
-        } else if resetStack {
+        } else {
+            guard path.last != route, resetStack || path.isEmpty else { return }
+            viewModel.setCoveredByThread(true)
             path = [route]
-        } else if path.last != route {
-            path.append(route)
         }
+        viewModel.markOpened(contactID: contactID)
     }
 
     private var detailContactID: String? {
-        if case .conversation(let contactID)? = detailRoute { return contactID }
+        if case .conversation(let contactID, _)? = detailRoute { return contactID }
         return nil
     }
 
@@ -202,9 +225,9 @@ struct ChatsRootView: View {
                 .navigationSplitViewColumnWidth(min: 320, ideal: 380, max: 460)
         } detail: {
             switch detailRoute {
-            case .conversation(let contactID):
+            case let .conversation(contactID, namespace):
                 NavigationStack {
-                    destination(for: .conversation(contactID: contactID))
+                    destination(for: .conversation(contactID: contactID, namespace: namespace))
                 }
                 // Reconstruir el detalle al cambiar de contacto.
                 .id(contactID)
@@ -233,15 +256,17 @@ struct ChatsRootView: View {
     @ViewBuilder
     private func destination(for route: ChatsRoute) -> some View {
         switch route {
-        case .conversation(let contactID):
-            ConversationScreen(
-                contactID: contactID,
-                seedContact: viewModel.row(for: contactID),
-                onInboxActivity: { activity in
-                    viewModel.applyActivity(activity)
-                }
-            )
-            .id(ConversationIdentity(contactID: contactID, namespace: bootstrapIdentity.namespace))
+        case .conversation(let contactID, let namespace):
+            if namespace == nil || namespace == bootstrapIdentity.namespace {
+                ConversationScreen(
+                    contactID: contactID,
+                    seedContact: viewModel.row(for: contactID),
+                    onInboxActivity: { activity in
+                        viewModel.applyActivity(activity)
+                    }
+                )
+                .id(ConversationIdentity(contactID: contactID, namespace: bootstrapIdentity.namespace))
+            }
         }
     }
 }

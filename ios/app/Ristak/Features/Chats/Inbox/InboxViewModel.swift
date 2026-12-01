@@ -98,10 +98,9 @@ final class InboxViewModel {
     private(set) var chatbotGoalRows: [ChatContact] = []
     private(set) var chatbotStatesByContactID: [String: [ConversationAgentState]] = [:]
     private(set) var hasMore = false
-    private(set) var isInitialLoading = false
+    private(set) var hasResolvedInboxPage = false
     private(set) var isLoadingMore = false
     private(set) var loadMoreFailed = false
-    private(set) var isSilentRefreshing = false
     /// La bandeja usa stale-while-revalidate: el snapshot aparece de inmediato
     /// y la red lo reemplaza silenciosamente. Ocultarlo durante el montaje deja
     /// una lista en blanco cuando SwiftUI cancela la primera tarea de carga.
@@ -117,10 +116,12 @@ final class InboxViewModel {
     /// Parámetros (query + número) con los que se cargó `rows`; si cambian,
     /// la siguiente recarga REEMPLAZA en vez de fusionar.
     private var loadedFetchKey = ""
+    @ObservationIgnored private var pageTask: Task<Bool, Never>?
+    @ObservationIgnored private var paginationTask: Task<Void, Never>?
+    private var inboxLoadGeneration: UInt64 = 0
     private var refreshBurstGate = ChatRefreshBurstGate()
     private var trailingRefreshTask: Task<Void, Never>?
     private var trailingRefreshTaskID: UUID?
-    private var refreshBurstGeneration: UInt64 = 0
     /// Ids de actividad ya aplicada. iPad puede recibir el mismo evento por el
     /// SSE de la bandeja y por el callback del hilo; el set evita duplicar
     /// badges. El orden acota la memoria sin depender de un TTL.
@@ -152,6 +153,7 @@ final class InboxViewModel {
     /// Cadena serial de operaciones start/stop del engine SSE (ver
     /// `startEventsStream`/`enqueueEventsStop`).
     private var realtimeControl: Task<Void, Never>?
+    private var realtimeEnabled = false
     private var isScenePaused = false
     /// La bandeja está tapada por un hilo abierto en pantalla compacta (iPhone).
     /// Mientras lo esté, su realtime propio se suspende para no correr un SSE
@@ -170,7 +172,8 @@ final class InboxViewModel {
     private var searchDebounceTask: Task<Void, Never>?
     /// Contactos hallados por `/contacts/search` que aún NO están en la bandeja
     /// ya cargada (sección «Contactos encontrados»).
-    private(set) var contactSuggestions: [ChatContact] = []
+    private var contactSuggestions: [ChatContact] = []
+    private var contactSuggestionsQuery: String?
     private(set) var isSearchingContacts = false
     /// La última búsqueda al servidor falló por red → aviso «Sin conexión»
     /// (solo si además NO hubo coincidencias locales).
@@ -221,10 +224,6 @@ final class InboxViewModel {
 
     /// Mensaje transitorio para alertas simples («No se guardó el filtro», …).
     var transientAlertMessage: String?
-    /// Triggers de hápticos (`sensoryFeedback`).
-    private(set) var selectionHapticTick = 0
-    private(set) var impactHapticTick = 0
-    private(set) var successHapticTick = 0
 
     init() {}
 
@@ -248,17 +247,13 @@ final class InboxViewModel {
         let previous = namespace
         guard previous != newNamespace else { return }
         invalidateSatelliteContextLoad()
+        invalidatePageLoads()
         namespace = newNamespace
         localState.configure(namespace: newNamespace)
         refreshAgentAvailability()
 
-        if previous == nil {
-            // La primera identidad real puede llegar mientras la `.task` inicial
-            // está cancelándose. Libera su gate para que la nueva tarea no quede
-            // reducida a un follow-up que el intento cancelado nunca ejecutará.
-            invalidateRefreshBackpressure()
-        }
         if previous != nil, previous != newNamespace {
+            enqueueEventsStop()
             clearAccountScopedState()
         }
         guard let newNamespace else { return }
@@ -270,6 +265,7 @@ final class InboxViewModel {
             let cachedRows = ChatInboxDiskCache.load()
             if !cachedRows.isEmpty {
                 rows = cachedRows
+                loadedFetchKey = currentFetchKey
                 isShowingCachedData = true
                 isAwaitingCachedEmptyConfirmation = false
                 syncUnreadBadge()
@@ -294,14 +290,15 @@ final class InboxViewModel {
         }
         directoryPrewarmTask = task
         Task { [weak self] in
-            guard let contacts = await task.value else { return }
-            self?.indexDirectoryContacts(contacts, validatesDestinations: true)
+            guard let contacts = await task.value,
+                  !task.isCancelled,
+                  let self, self.namespace == newNamespace else { return }
+            self.indexDirectoryContacts(contacts, validatesDestinations: true)
         }
     }
 
     private func clearAccountScopedState() {
         activitySessionGeneration &+= 1
-        invalidateRefreshBackpressure()
         for task in unknownContactResolutionTasks.values { task.cancel() }
         unknownContactResolutionTasks.removeAll()
         unknownContactResolutionIDs.removeAll()
@@ -321,6 +318,10 @@ final class InboxViewModel {
         appliedActivityOrder.removeAll()
         pendingActivityByContactID.removeAll()
         contactSuggestions = []
+        contactSuggestionsQuery = nil
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        isSearchingContacts = false
         navigationSeedContacts.removeAll()
         directoryContactByID.removeAll()
         validatedDestinationContactIDs.removeAll()
@@ -352,13 +353,21 @@ final class InboxViewModel {
         satelliteContextTaskID = nil
     }
 
-    private func invalidateRefreshBackpressure() {
-        refreshBurstGeneration &+= 1
+    private func invalidatePageLoads() {
+        inboxLoadGeneration &+= 1
+        pageTask?.cancel()
+        pageTask = nil
+        paginationTask?.cancel()
+        paginationTask = nil
+        isLoadingMore = false
+        loadMoreFailed = false
+        hasResolvedInboxPage = false
+        loadErrorMessage = nil
+        isAccessDenied = false
         trailingRefreshTask?.cancel()
         trailingRefreshTask = nil
         trailingRefreshTaskID = nil
         refreshBurstGate.reset()
-        isSilentRefreshing = false
     }
 
     var isConfigured: Bool { configured }
@@ -408,7 +417,7 @@ final class InboxViewModel {
     func initialLoad(
         markFirstSyncCompleted: Bool = false
     ) async -> Bool {
-        guard rows.isEmpty || isShowingCachedData else {
+        guard !hasResolvedInboxPage || isShowingCachedData || isAccessDenied || loadErrorMessage != nil else {
             if !Task.isCancelled {
                 primaryLoadFinished = true
                 scheduleSatelliteContextLoad()
@@ -416,14 +425,11 @@ final class InboxViewModel {
             return true
         }
         let performanceSpan = RistakObservability.begin(.chatInboxLoad)
+        let requestNamespace = namespace
         let hadVisibleRows = !rows.isEmpty
         if hadVisibleRows {
             performanceSpan.finish(outcome: .success, itemCount: rows.count)
         }
-        isInitialLoading = rows.isEmpty
-        loadErrorMessage = nil
-        isAccessDenied = false
-
         // Directorio e inbox son las únicas fuentes primarias. Sus esperas de red
         // se solapan para que el arranque pague el timeout más lento, no la suma.
         // Etiquetas, canales y labels se piden DESPUÉS y nunca retienen el shell.
@@ -431,6 +437,10 @@ final class InboxViewModel {
             directory: { [self] in await fetchPrimaryDirectory() },
             inbox: { [self] in await loadInitialInboxWithBackpressure() }
         )
+        guard !Task.isCancelled, requestNamespace == namespace else {
+            if !hadVisibleRows { performanceSpan.finish(outcome: .cancelled) }
+            return false
+        }
         if let directoryContacts = primaries.directory {
             indexDirectoryContacts(directoryContacts, validatesDestinations: true)
         }
@@ -445,9 +455,7 @@ final class InboxViewModel {
 
         if !hadVisibleRows {
             let outcome: RistakPerformanceOutcome
-            if Task.isCancelled {
-                outcome = .cancelled
-            } else if isAccessDenied {
+            if isAccessDenied {
                 outcome = .unavailable
             } else if !hasUsablePrimaryState || loadErrorMessage != nil {
                 outcome = .failed
@@ -456,10 +464,8 @@ final class InboxViewModel {
             }
             performanceSpan.finish(outcome: outcome, itemCount: rows.count)
         }
-        if !Task.isCancelled {
-            primaryLoadFinished = true
-            scheduleSatelliteContextLoad()
-        }
+        primaryLoadFinished = true
+        scheduleSatelliteContextLoad()
         return hasUsablePrimaryState
     }
 
@@ -475,15 +481,15 @@ final class InboxViewModel {
     /// sola vez; nunca se solapan dos inbox completos durante el bootstrap.
     private func loadInitialInboxWithBackpressure() async -> Bool {
         guard refreshBurstGate.beginOrQueue() else { return !rows.isEmpty }
-        let expectedGeneration = refreshBurstGeneration
+        let expectedGeneration = inboxLoadGeneration
 
-        var loaded = await reloadFromServer(showSpinner: rows.isEmpty)
-        guard expectedGeneration == refreshBurstGeneration else { return loaded }
+        var loaded = await reloadFromServer()
+        guard expectedGeneration == inboxLoadGeneration else { return loaded }
         if !Task.isCancelled, refreshBurstGate.consumeFollowUp() {
-            let followUpLoaded = await reloadFromServer(showSpinner: false)
+            let followUpLoaded = await reloadFromServer()
             loaded = loaded || followUpLoaded
         }
-        guard expectedGeneration == refreshBurstGeneration else { return loaded }
+        guard expectedGeneration == inboxLoadGeneration else { return loaded }
         let needsTrailing = refreshBurstGate.finishBurst()
         if needsTrailing, !Task.isCancelled {
             scheduleTrailingRefresh(generation: expectedGeneration)
@@ -622,7 +628,8 @@ final class InboxViewModel {
         }
         guard !activeFilter.isPhoneFilter else { return }
         activeFilter = .phone(saved)
-        Task { await reloadFromServer(showSpinner: false) }
+        invalidatePageLoads()
+        requestSilentRefresh()
     }
 
     // MARK: - Fetch de páginas
@@ -663,26 +670,28 @@ final class InboxViewModel {
         return "\(phoneID)|\(goalScope)"
     }
 
-    /// Recarga completa (primera página) respetando query y filtro de número.
+    /// La apertura, los tirones de la lista y los nudges comparten el primer GET.
     @discardableResult
-    private func reloadFromServer(showSpinner: Bool) async -> Bool {
-        let startingActivityRevision = activityRevision
-        let requestNamespace = namespace
-        if showSpinner {
-            isInitialLoading = true
-        } else {
-            // Carga inicial con caché ya pintada: refresco en segundo plano; el
-            // spinner del título «Chats» lo refleja sin bloquear la vista.
-            isSilentRefreshing = true
+    private func reloadFromServer() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if let pageTask { return await pageTask.value }
+        let generation = inboxLoadGeneration
+        let task = Task { [weak self] in
+            guard let self else { return false }
+            let loaded = await self.loadFirstPage(generation: generation)
+            if generation == self.inboxLoadGeneration { self.pageTask = nil }
+            return loaded
         }
-        defer {
-            isInitialLoading = false
-            isSilentRefreshing = false
-        }
+        pageTask = task
+        return await task.value
+    }
 
+    private func loadFirstPage(generation: UInt64) async -> Bool {
+        guard !Task.isCancelled, generation == inboxLoadGeneration else { return false }
+        let startingActivityRevision = activityRevision
         let fetchKey = currentFetchKey
         if activeFilter == .quick(.chatbot) {
-            Task { await refreshChatbotStates() }
+            Task { await refreshChatbotStates(generation: generation) }
         }
         do {
             // `warmProfilePictures=true` puede consultar proveedores externos y
@@ -694,8 +703,10 @@ final class InboxViewModel {
             // Si cambió la cuenta, el número o el scope mientras volaba esta
             // carga, descartar el lote; la tarea ligada a la identidad vigente
             // ya inició su propio request.
-            guard requestNamespace == namespace,
+            guard !Task.isCancelled,
+                  generation == inboxLoadGeneration,
                   fetchKey == currentFetchKey else { return false }
+            hasResolvedInboxPage = true
             if activeFilter == .quick(.chatbot) {
                 isShowingCachedData = false
                 validateStoredDestinations(in: page)
@@ -709,7 +720,7 @@ final class InboxViewModel {
                 syncUnreadBadge()
                 return true
             }
-            let wasShowingCachedData = isShowingCachedData
+            let wasShowingCachedData = isShowingCachedData && loadedFetchKey == fetchKey
             let shouldDeferCachedEmpty = page.isEmpty
                 && wasShowingCachedData
                 && !isAwaitingCachedEmptyConfirmation
@@ -726,18 +737,9 @@ final class InboxViewModel {
                     isShowingCachedData = false
                     isAwaitingCachedEmptyConfirmation = false
                     ChatInboxDiskCache.clear()
-                } else if page.isEmpty, !rows.isEmpty || wasShowingCachedData {
-                    // Vacío TRANSITORIO durante bootstrap/replace (un 200 con []
-                    // mientras aún hay chats): NO tirar lo que ya se muestra (caché
-                    // o filas previas) ni envenenar el snapshot de disco con []. El
-                    // snapshot sí pide una confirmación inmediata; su segundo `[]`
-                    // queda como autoridad y limpia la copia local.
-                    if wasShowingCachedData {
-                        isShowingCachedData = true
-                        if shouldDeferCachedEmpty {
-                            isAwaitingCachedEmptyConfirmation = true
-                        }
-                    }
+                } else if shouldDeferCachedEmpty {
+                    // Solo una copia del mismo scope contradice el primer `[]`.
+                    isAwaitingCachedEmptyConfirmation = true
                 } else {
                     let reconciled = reconcilePendingActivities(in: page, serverPage: page)
                     if rows != reconciled { rows = reconciled }
@@ -761,7 +763,7 @@ final class InboxViewModel {
             loadedFetchKey = fetchKey
             if loadErrorMessage != nil { loadErrorMessage = nil }
             if isAccessDenied { isAccessDenied = false }
-            if !page.isEmpty {
+            if !shouldDeferCachedEmpty {
                 isShowingCachedData = false
                 isAwaitingCachedEmptyConfirmation = false
             }
@@ -779,19 +781,21 @@ final class InboxViewModel {
                 requestSilentRefresh()
             }
             return true
-        } catch let error as RistakAPIError {
-            guard requestNamespace == namespace else { return false }
-            isAccessDenied = error.isAccessDenied
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard !Task.isCancelled,
+                  generation == inboxLoadGeneration,
+                  fetchKey == currentFetchKey else { return false }
+            let apiError = error as? RistakAPIError
+            isAccessDenied = apiError?.isAccessDenied ?? false
             // Conserva el fallo aun con snapshot para diagnóstico/reintento, pero
             // `InboxScreen` solo pinta el error a pantalla completa cuando no hay
             // filas. Los datos guardados nunca se reemplazan por el error.
-            loadErrorMessage = error.kind == .featureUnavailable
+            loadErrorMessage = apiError?.kind == .featureUnavailable
                 ? nil
                 : "No se pudieron cargar los chats."
-            return false
-        } catch {
-            guard requestNamespace == namespace else { return false }
-            loadErrorMessage = "No se pudieron cargar los chats."
+            hasResolvedInboxPage = true
             return false
         }
     }
@@ -806,7 +810,7 @@ final class InboxViewModel {
     }
 
     private func scheduleRoutineThreadPrewarm() {
-        guard namespace != nil,
+        guard namespace != nil, !isCoveredByThread, !isScenePaused,
               routineThreadPrewarmTask == nil,
               let namespaceToken = RistakSnapshotCache.shared.namespaceToken() else { return }
         let contactIDs = ChatThreadPrewarmPolicy.candidateContactIDs(from: rows)
@@ -825,7 +829,7 @@ final class InboxViewModel {
     }
 
     private func scheduleActivityThreadPrewarm(contactID: String) {
-        guard namespace != nil,
+        guard namespace != nil, !isCoveredByThread, !isScenePaused,
               let namespaceToken = RistakSnapshotCache.shared.namespaceToken() else { return }
         activityThreadPrewarmTasks[contactID]?.cancel()
         let expectedNamespace = namespace
@@ -865,20 +869,33 @@ final class InboxViewModel {
     /// `.onAppear` de CADA fila y hacía un `firstIndex` O(n) sobre `displayRows`
     /// por aparición → coste ~O(n²) al hacer scroll. Ahora es O(1).
     func loadMoreIfNeeded() {
-        guard hasMore, !isLoadingMore else { return }
-        Task { await loadMore() }
+        guard !loadMoreFailed else { return }
+        startPagination()
     }
 
-    private func loadMore() async {
-        guard hasMore, !isLoadingMore else { return }
+    private func startPagination() {
+        guard hasMore, paginationTask == nil, loadedFetchKey == currentFetchKey else { return }
+        let generation = inboxLoadGeneration
         isLoadingMore = true
         loadMoreFailed = false
-        defer { isLoadingMore = false }
+        paginationTask = Task { [weak self] in
+            guard let self else { return }
+            await self.loadMore(generation: generation)
+            if generation == self.inboxLoadGeneration {
+                self.paginationTask = nil
+                self.isLoadingMore = false
+            }
+        }
+    }
+
+    private func loadMore(generation: UInt64) async {
+        guard !Task.isCancelled, generation == inboxLoadGeneration else { return }
         let fetchKey = currentFetchKey
         do {
             let page = try await fetchPage(offset: serverOffset)
             // Descartar lotes si una recarga movió los params mientras tanto.
-            guard fetchKey == currentFetchKey, fetchKey == loadedFetchKey else { return }
+            guard !Task.isCancelled, generation == inboxLoadGeneration,
+                  fetchKey == currentFetchKey, fetchKey == loadedFetchKey else { return }
             validateStoredDestinations(in: page)
             if activeFilter == .quick(.chatbot) {
                 chatbotGoalRows = ChatInboxPaginator.appendPage(chatbotGoalRows, page: page)
@@ -894,7 +911,11 @@ final class InboxViewModel {
             serverOffset += page.count
             hasMore = ChatInboxPaginator.hasMore(batchCount: page.count, limit: ChatsService.defaultPageSize)
             syncUnreadBadge()
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled, generation == inboxLoadGeneration,
+                  fetchKey == currentFetchKey, fetchKey == loadedFetchKey else { return }
             // Un fallo transitorio no significa fin del historial. Conservar
             // `hasMore` permite que el siguiente centinela/reintento continue
             // paginando en lugar de cortar la bandeja para toda la sesion.
@@ -904,14 +925,14 @@ final class InboxViewModel {
 
     func retryLoadMore() {
         guard loadMoreFailed else { return }
-        Task { await loadMore() }
+        startPagination()
     }
 
     // MARK: - Refresh vivo (SSE + polling + pull-to-refresh)
 
     /// Pull-to-refresh explícito.
     func refreshNow() async {
-        await reloadFromServer(showSpinner: false)
+        await reloadFromServer()
     }
 
     /// Aplica en memoria la actividad minima que ya conocemos por el envio
@@ -1162,10 +1183,9 @@ final class InboxViewModel {
     /// Refresh coalescido (nudge SSE / push foreground / tick de polling). Una
     /// ráfaga admite el request en vuelo + una confirmación, nunca un loop sin fin.
     func requestSilentRefresh() {
-        guard configured else { return }
+        guard realtimeEnabled, !isScenePaused, !isCoveredByThread else { return }
         guard refreshBurstGate.beginOrQueue() else { return }
-        let expectedGeneration = refreshBurstGeneration
-        isSilentRefreshing = true
+        let expectedGeneration = inboxLoadGeneration
         Task { [weak self] in
             guard let self else { return }
             await self.performSilentRefreshBurst(generation: expectedGeneration)
@@ -1173,15 +1193,15 @@ final class InboxViewModel {
     }
 
     private func performSilentRefreshBurst(generation: UInt64) async {
-        await reloadFromServer(showSpinner: false)
-        guard generation == refreshBurstGeneration else { return }
+        guard generation == inboxLoadGeneration else { return }
+        await reloadFromServer()
+        guard generation == inboxLoadGeneration else { return }
         if !Task.isCancelled, refreshBurstGate.consumeFollowUp() {
-            await reloadFromServer(showSpinner: false)
+            await reloadFromServer()
         }
-        guard generation == refreshBurstGeneration else { return }
+        guard generation == inboxLoadGeneration else { return }
 
         let needsTrailing = refreshBurstGate.finishBurst()
-        isSilentRefreshing = false
         if needsTrailing, !Task.isCancelled {
             scheduleTrailingRefresh(generation: generation)
         } else if needsTrailing {
@@ -1190,7 +1210,7 @@ final class InboxViewModel {
     }
 
     private func scheduleTrailingRefresh(generation: UInt64) {
-        guard generation == refreshBurstGeneration,
+        guard generation == inboxLoadGeneration,
               trailingRefreshTask == nil,
               refreshBurstGate.isCoolingDown else { return }
         let taskID = UUID()
@@ -1210,7 +1230,7 @@ final class InboxViewModel {
 
             guard let self,
                   self.trailingRefreshTaskID == taskID,
-                  generation == self.refreshBurstGeneration else { return }
+                  generation == self.inboxLoadGeneration else { return }
             self.trailingRefreshTask = nil
             self.trailingRefreshTaskID = nil
             guard !Task.isCancelled,
@@ -1218,7 +1238,6 @@ final class InboxViewModel {
                 self.refreshBurstGate.cancelCooldown()
                 return
             }
-            self.isSilentRefreshing = true
             await self.performSilentRefreshBurst(generation: generation)
         }
     }
@@ -1234,6 +1253,7 @@ final class InboxViewModel {
     /// sano baja a 2 min; durante una caída usa fallback de 25 s.
     func startRealtime() {
         guard configured else { return }
+        realtimeEnabled = true
         reconcileInboxPolling()
         startEventsStream()
     }
@@ -1246,7 +1266,7 @@ final class InboxViewModel {
     /// Mantiene exactamente un ticker `inbox`. Cambiar de estado reemplaza el
     /// intervalo anterior; frames connected/disconnected repetidos son no-op.
     private func reconcileInboxPolling() {
-        let shouldSchedule = configured && !isScenePaused && !isCoveredByThread
+        let shouldSchedule = realtimeEnabled && !isScenePaused && !isCoveredByThread
         guard shouldSchedule else {
             if scheduledInboxPollingInterval != nil {
                 pollingClock.cancel("inbox")
@@ -1268,7 +1288,7 @@ final class InboxViewModel {
     /// conexión recién abierta y el realtime quedaría muerto hasta el próximo
     /// cambio de escena.
     private func startEventsStream() {
-        guard realtimeTask == nil else { return }
+        guard realtimeEnabled, !isScenePaused, !isCoveredByThread, realtimeTask == nil else { return }
         let client = eventsClient
         let previous = realtimeControl
         let task = Task { [weak self] in
@@ -1319,9 +1339,12 @@ final class InboxViewModel {
     }
 
     func stopRealtime() {
+        realtimeEnabled = false
+        invalidatePageLoads()
+        invalidateSatelliteContextLoad()
+        cancelThreadPrewarming()
         pollingClock.cancelAll()
         scheduledInboxPollingInterval = nil
-        cancelTrailingRefresh()
         _ = realtimePollingPolicy.setConnected(false)
         enqueueEventsStop(updateConnectionState: false)
     }
@@ -1339,9 +1362,10 @@ final class InboxViewModel {
         isScenePaused = paused
         if paused {
             pollingClock.setPaused(true)
+            cancelThreadPrewarming()
             cancelTrailingRefresh()
             enqueueEventsStop()
-        } else if configured && !isCoveredByThread {
+        } else if realtimeEnabled && !isCoveredByThread {
             // Programa el fallback mientras el reloj sigue pausado; al
             // reanudar se ejecuta una sola reconciliación inmediata.
             reconcileInboxPolling()
@@ -1361,10 +1385,12 @@ final class InboxViewModel {
         isCoveredByThread = covered
         if covered {
             cancelTrailingRefresh()
+            cancelThreadPrewarming()
             enqueueEventsStop()
             reconcileInboxPolling()
-        } else if !isScenePaused {
-            startRealtime()
+        } else if realtimeEnabled && !isScenePaused {
+            reconcileInboxPolling()
+            startEventsStream()
             requestSilentRefresh()
         }
     }
@@ -1374,7 +1400,8 @@ final class InboxViewModel {
         // se pinta al instante en el arranque en frío. La búsqueda ya no toca
         // `rows`, así que siempre reflejan la bandeja completa.
         guard !activeFilter.isPhoneFilter,
-              !activeFilter.usesGoalCompletedServerScope else { return }
+              !activeFilter.usesGoalCompletedServerScope,
+              currentFetchKey == loadedFetchKey else { return }
         ChatInboxDiskCache.save(rows)
     }
 
@@ -1393,10 +1420,11 @@ final class InboxViewModel {
     /// estén en la bandeja cargada. Debounce 240 ms (doc 14 §6.2).
     func searchTextDidChange() {
         searchDebounceTask?.cancel()
+        contactSuggestions = []
+        contactSuggestionsQuery = nil
         let text = trimmedSearch
 
         guard !text.isEmpty else {
-            contactSuggestions = []
             isSearchingContacts = false
             searchServerUnavailable = false
             return
@@ -1408,7 +1436,6 @@ final class InboxViewModel {
 
         // 1 carácter: solo coincidencias locales, no molestamos al servidor.
         guard text.count >= 2 else {
-            contactSuggestions = []
             isSearchingContacts = false
             return
         }
@@ -1425,11 +1452,14 @@ final class InboxViewModel {
     /// por red se marca `searchServerUnavailable`; la vista solo enseña el aviso
     /// «Sin conexión» cuando además NO hubo coincidencias locales.
     private func runServerContactSearch(query: String) async {
-        defer { if trimmedSearch == query { isSearchingContacts = false } }
+        defer {
+            if !Task.isCancelled, trimmedSearch == query { isSearchingContacts = false }
+        }
         do {
             let found = try await contactsService.searchContacts(query: query)
             guard !Task.isCancelled, trimmedSearch == query else { return }
             contactSuggestions = found
+            contactSuggestionsQuery = query
             searchServerUnavailable = false
         } catch {
             guard !Task.isCancelled, trimmedSearch == query else { return }
@@ -1459,10 +1489,10 @@ final class InboxViewModel {
 
     /// Contactos del servidor que aún NO aparecen entre las coincidencias
     /// locales (para la sección «Contactos encontrados»).
-    var suggestionRows: [ChatContact] {
-        guard isSearchActive else { return [] }
-        let localIDs = Set(localSearchMatches.map(\.id))
-        return contactSuggestions.filter { !localIDs.contains($0.id) }
+    func suggestionRows(excluding localRows: [ChatContact]) -> [ChatContact] {
+        guard contactSuggestionsQuery == trimmedSearch else { return [] }
+        var seen = Set(localRows.map(\.id))
+        return contactSuggestions.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
     }
 
     // MARK: - Filtros activos
@@ -1490,7 +1520,8 @@ final class InboxViewModel {
             }
         }
         if wasPhone || filter.isPhoneFilter || wasGoalCompleted || filter.usesGoalCompletedServerScope {
-            Task { await reloadFromServer(showSpinner: true) }
+            invalidatePageLoads()
+            requestSilentRefresh()
         }
     }
 
@@ -1637,15 +1668,19 @@ final class InboxViewModel {
                 return lhs.offset < rhs.offset
             }.map(\.element)
         }
-        // Fijados siempre arriba, conservando entre ellos y entre los demás el
-        // orden que ya determinó servidor/filtro/modo de ordenamiento.
-        list = list.enumerated().sorted { lhs, rhs in
-            let lhsPinned = localState.isPinned(lhs.element.id)
-            let rhsPinned = localState.isPinned(rhs.element.id)
-            if lhsPinned != rhsPinned { return lhsPinned }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-        return list
+        let pinnedIDs = localState.pinnedIDs
+        guard !pinnedIDs.isEmpty else { return list }
+        // Partición estable: cada grupo conserva el orden que ya tenía.
+        var pinned: [ChatContact] = []
+        var unpinned: [ChatContact] = []
+        for contact in list {
+            if pinnedIDs.contains(contact.id) {
+                pinned.append(contact)
+            } else {
+                unpinned.append(contact)
+            }
+        }
+        return pinned + unpinned
     }
 
     private func matchesActiveFilter(_ contact: ChatContact) -> Bool {
@@ -1750,11 +1785,13 @@ final class InboxViewModel {
 
     // MARK: - Leídos
 
-    /// Al abrir un chat: optimista a 0 + POST fire-and-forget (doc 03 §4.6).
+    /// El hilo confirma el leído tras cargar su primera página; la bandeja solo
+    /// actualiza el indicador local para que el toque responda de inmediato.
     func markOpened(contactID: String) {
-        localState.setManuallyUnread(false, contactIDs: [contactID])
+        if localState.isManuallyUnread(contactID) {
+            localState.setManuallyUnread(false, contactIDs: [contactID])
+        }
         setUnreadZero(ids: [contactID])
-        Task { try? await chatsService.markChatRead(contactId: contactID) }
     }
 
     func markRead(contactID: String) {
@@ -1763,18 +1800,19 @@ final class InboxViewModel {
         Task {
             try? await chatsService.markChatRead(contactId: contactID)
         }
-        successHapticTick &+= 1
     }
 
     private func setUnreadZero(ids: [String]) {
         let idSet = Set(ids)
         for index in rows.indices where idSet.contains(rows[index].id) {
-            rows[index].unreadCount = 0
-            rows[index].agentGoalCompletedUnreviewed = false
+            if rows[index].unreadCount != 0 { rows[index].unreadCount = 0 }
+            if rows[index].agentGoalCompletedUnreviewed { rows[index].agentGoalCompletedUnreviewed = false }
         }
         for index in chatbotGoalRows.indices where idSet.contains(chatbotGoalRows[index].id) {
-            chatbotGoalRows[index].unreadCount = 0
-            chatbotGoalRows[index].agentGoalCompletedUnreviewed = false
+            if chatbotGoalRows[index].unreadCount != 0 { chatbotGoalRows[index].unreadCount = 0 }
+            if chatbotGoalRows[index].agentGoalCompletedUnreviewed {
+                chatbotGoalRows[index].agentGoalCompletedUnreviewed = false
+            }
         }
         syncUnreadBadge()
     }
@@ -1785,7 +1823,6 @@ final class InboxViewModel {
             rows[index].unreadCount = max(1, rows[index].unreadCount)
         }
         syncUnreadBadge()
-        successHapticTick &+= 1
     }
 
     // MARK: - Silenciar / archivar (estado local)
@@ -1797,12 +1834,10 @@ final class InboxViewModel {
     func setArchived(_ archived: Bool, contactID: String) {
         localState.setArchived(archived, contactIDs: [contactID])
         syncUnreadBadge()
-        successHapticTick &+= 1
     }
 
     func setPinned(_ pinned: Bool, contactID: String) {
         localState.setPinned(pinned, contactIDs: [contactID])
-        successHapticTick &+= 1
     }
 
     // MARK: - Selección múltiple (doc 03 §4.7)
@@ -1813,7 +1848,6 @@ final class InboxViewModel {
         isSelecting = true
         selectedIDs = []
         if let contactID { selectedIDs.insert(contactID) }
-        selectionHapticTick &+= 1
     }
 
     func cancelSelection() {
@@ -1870,7 +1904,6 @@ final class InboxViewModel {
                 }
                 self.selectedIDs = ChatInboxSelection.selectingAll(ids)
                 self.isSelectingAll = false
-                self.selectionHapticTick &+= 1
             } catch is CancellationError {
                 guard let self, self.selectionRequestGeneration == requestGeneration else { return }
                 self.isSelectingAll = false
@@ -1888,26 +1921,19 @@ final class InboxViewModel {
         guard !ids.isEmpty else { return }
         setUnreadZero(ids: ids)
         Task { try? await chatsService.markChatsRead(contactIds: ids) }
-        successHapticTick &+= 1
         cancelSelection()
     }
 
     func archiveSelected() {
         localState.setArchived(true, contactIDs: Array(selectedIDs))
         syncUnreadBadge()
-        successHapticTick &+= 1
         cancelSelection()
     }
 
     func restoreSelected() {
         localState.setArchived(false, contactIDs: Array(selectedIDs))
         syncUnreadBadge()
-        successHapticTick &+= 1
         cancelSelection()
-    }
-
-    func triggerImpactHaptic() {
-        impactHapticTick &+= 1
     }
 
     // MARK: - Chips para la UI
@@ -2228,7 +2254,6 @@ final class InboxViewModel {
             do {
                 try await appConfig.setAppConfigValue(json, forKey: RistakAppConfigKey.customFilterPresets)
                 self.select(filter: .custom(presetID))
-                self.successHapticTick &+= 1
             } catch {
                 self.transientAlertMessage = "No se guardó el filtro"
             }
@@ -2276,7 +2301,6 @@ final class InboxViewModel {
             return .alreadyTagged
         }
         try await tagsService.addTag(tag.id, toContact: contact.id)
-        successHapticTick &+= 1
         requestSilentRefresh()
         return .applied
     }
@@ -2288,7 +2312,6 @@ final class InboxViewModel {
             tagsCatalog.append(created)
         }
         try await tagsService.addTag(created.id, toContact: contact.id)
-        successHapticTick &+= 1
         requestSilentRefresh()
     }
 
@@ -2328,7 +2351,6 @@ final class InboxViewModel {
                 externalId: "native-scheduled-\(Int(Date().timeIntervalSince1970 * 1000))"
             )
         )
-        successHapticTick &+= 1
     }
 
     /// Remitente: último inbound → último saliente → preferido del contacto →
@@ -2355,9 +2377,10 @@ final class InboxViewModel {
 
     // MARK: - Agente conversacional (sheet «Más acciones», doc 03 §4.4)
 
-    private func refreshChatbotStates() async {
+    private func refreshChatbotStates(generation: UInt64) async {
         guard activeFilter == .quick(.chatbot) else { return }
         guard let states = try? await agentService.fetchStates(statuses: ["active", "paused"]),
+              !Task.isCancelled, generation == inboxLoadGeneration,
               activeFilter == .quick(.chatbot) else { return }
         chatbotStatesByContactID = Dictionary(grouping: states.filter { !$0.contactId.isEmpty }, by: \.contactId)
     }
@@ -2383,7 +2406,6 @@ final class InboxViewModel {
                 allOK = false
             }
         }
-        if allOK { successHapticTick &+= 1 }
         return allOK
     }
 

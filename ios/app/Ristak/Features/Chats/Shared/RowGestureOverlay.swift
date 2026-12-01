@@ -7,7 +7,7 @@ import UIKit
 /// El `.onLongPressGesture` de SwiftUI dentro de un `List` se siente lentísimo:
 /// el List arbitra entre scroll y toque (delaysContentTouches) y un
 /// micro-movimiento cancela y reinicia el gesto. Con recognizers de UIKit el
-/// long-press dispara rápido y CONFIABLE (0.3 s, tolerancia amplia) en cuanto
+/// long-press dispara a los 0.3 s con la tolerancia nativa en cuanto
 /// entra en estado `.began`, conviviendo con el scroll del List (reconocimiento
 /// simultáneo). El tap se maneja aquí también para no competir con el long-press.
 struct RowGestureOverlay: UIViewRepresentable {
@@ -30,9 +30,9 @@ struct RowGestureOverlay: UIViewRepresentable {
             action: #selector(Coordinator.handleLongPress(_:))
         )
         longPress.minimumPressDuration = 0.3
-        longPress.allowableMovement = 40
         longPress.delegate = context.coordinator
         view.addGestureRecognizer(longPress)
+        tap.require(toFail: longPress)
 
         return view
     }
@@ -52,10 +52,19 @@ struct RowGestureOverlay: UIViewRepresentable {
         }
 
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-            // Dispara en cuanto se cumple la duración (estado `.began`): haptic +
-            // sheet al instante, sin esperar a que el dedo se levante.
             guard gesture.state == .began else { return }
             parent.onLongPress()
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            var ancestor = gestureRecognizer.view?.superview
+            while let view = ancestor {
+                if let scrollView = view as? UIScrollView {
+                    return !scrollView.isDragging && !scrollView.isDecelerating
+                }
+                ancestor = view.superview
+            }
+            return true
         }
 
         // SOLO el long-press convive con el pan del scroll del List: necesita
