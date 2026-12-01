@@ -295,7 +295,7 @@ final class ConversationViewModel {
         }
 
         if initialLoadTask == nil {
-            restoreThreadCache()
+            restoreThreadCache(ifCurrent: threadNamespace)
             initialLoadTask = Task { [weak self] in
                 await self?.performInitialLoad(generation: generation)
             }
@@ -567,8 +567,9 @@ final class ConversationViewModel {
 
     /// El snapshot ya vive en memoria bajo la cuenta activa. Pinta los mensajes
     /// guardados en la primera apertura y revalida en paralelo con la red.
-    private func restoreThreadCache() {
-        guard !blocksCachedHistory, threadNamespace != nil, serverMessages.isEmpty else { return }
+    func restoreThreadCache(ifCurrent namespace: RistakSnapshotCache.NamespaceToken?) {
+        guard let namespace, RistakSnapshotCache.shared.isCurrent(namespace),
+              !blocksCachedHistory, serverMessages.isEmpty else { return }
         let cached = ChatThreadSnapshotCache.load(contactID: contactID)
         guard !cached.isEmpty else { return }
         serverMessages = cached
