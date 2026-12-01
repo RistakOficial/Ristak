@@ -185,16 +185,10 @@ struct MessageRowView: View, Equatable {
             && lhs.contactPhotoURL == rhs.contactPhotoURL
     }
 
-    @State private var dragOffset: CGFloat = 0
-    /// True mientras el usuario arrastra la ruedita del scrubber de audio: bloquea
-    /// el swipe-para-responder para que no compitan ambos gestos horizontales.
+    @GestureState(resetTransaction: Transaction(animation: .spring(duration: 0.28)))
+    private var dragOffset: CGFloat = 0
+    /// Mientras se ajusta la posición de un audio, el globo no se arrastra.
     @State private var isScrubbingAudio = false
-    @State private var replyTriggered = false
-    /// True mientras el arrastre supera el umbral (para disparar el háptico una
-    /// sola vez por gesto, justo al cruzarlo).
-    @State private var reachedReplyThreshold = false
-    /// Trigger del háptico sutil al cruzar el umbral durante el swipe.
-    @State private var replyThresholdHaptic = false
     /// Presenta el selector ampliado de emojis (botón «+» del picker rápido).
     @State private var showsEmojiPicker = false
 
@@ -244,19 +238,12 @@ struct MessageRowView: View, Equatable {
                 agentSideMarker
             }
 
-            // La flecha vive FIJA en el hueco que revela el arrastre (entrante
-            // pegada a .leading, saliente a .trailing) y la burbuja se desliza
-            // POR ENCIMA con `.offset(x:)`, dejándola a la vista. Antes la flecha
-            // era un overlay del propio contenido desplazado, así que viajaba con
-            // la burbuja y nunca se veía (bug #5).
-            ZStack(alignment: isOutbound ? .trailing : .leading) {
-                replyArrowCue
-                bubbleContent
-                    .offset(x: dragOffset)
-            }
-            .simultaneousGesture(swipeToReplyGesture)
-            .sensoryFeedback(.impact(weight: .light), trigger: replyTriggered)
-            .sensoryFeedback(.impact(weight: .light, intensity: 0.5), trigger: replyThresholdHaptic)
+            bubbleContent
+                .offset(x: dragOffset)
+                .background(alignment: isOutbound ? .trailing : .leading) {
+                    replyArrowCue
+                }
+                .simultaneousGesture(swipeToReplyGesture)
 
             if message.sentByAgent && isOutbound {
                 agentSideMarker
@@ -987,33 +974,22 @@ struct MessageRowView: View, Equatable {
 
     private var swipeToReplyGesture: some Gesture {
         DragGesture(minimumDistance: 24)
-            .onChanged { value in
-                // Si el dedo está arrastrando la ruedita del audio, este gesto no
-                // debe mover la burbuja ni armar la respuesta.
-                guard !message.isScheduled, !isScrubbingAudio else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dx) > abs(dy) * 1.4 else { return }
-                // Entrantes arrastran a la derecha; salientes a la izquierda.
-                let directional = isOutbound ? min(0, dx) : max(0, dx)
-                dragOffset = max(-72, min(72, directional))
-                // Háptico sutil justo al cruzar el umbral (una sola vez por gesto).
-                let crossed = abs(dragOffset) >= replyThreshold
-                if crossed != reachedReplyThreshold {
-                    reachedReplyThreshold = crossed
-                    if crossed { replyThresholdHaptic.toggle() }
-                }
+            .updating($dragOffset) { value, offset, _ in
+                offset = replyOffset(for: value.translation)
             }
-            .onEnded { _ in
-                if !isScrubbingAudio, abs(dragOffset) >= replyThreshold {
-                    replyTriggered.toggle()
+            .onEnded { value in
+                if abs(replyOffset(for: value.translation)) >= replyThreshold {
                     actions.reply(message)
                 }
-                reachedReplyThreshold = false
-                withAnimation(.spring(duration: 0.28)) {
-                    dragOffset = 0
-                }
             }
+    }
+
+    private func replyOffset(for translation: CGSize) -> CGFloat {
+        guard !message.isScheduled, !isScrubbingAudio,
+              abs(translation.width) > abs(translation.height) * 1.4 else { return 0 }
+        return isOutbound
+            ? max(-72, min(0, translation.width))
+            : min(72, max(0, translation.width))
     }
 
     // MARK: Timer flotante de programados
