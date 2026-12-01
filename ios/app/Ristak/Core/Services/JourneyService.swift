@@ -2,7 +2,7 @@ import Foundation
 
 /// Journey / hilo de conversación (`GET /api/contacts/:id/conversation`, doc 04).
 /// - Hilo de chat: `chatMessagesOnly=true&includeBusinessMessages=true&
-///   refreshExternalStatuses=false&messageLimit=100` + cursor `beforeMessageDate`.
+///   refreshExternalStatuses=false&messageLimit=100` + cursor `beforeMessageDate` / `beforeMessageCursor`.
 /// - Journey completo (markers de pagos/citas + panel Info):
 ///   `includeBusinessMessages=true&refreshExternalStatuses=false`.
 struct JourneyService: Sendable {
@@ -21,6 +21,7 @@ struct JourneyService: Sendable {
         contactId: String,
         limit: Int = JourneyService.defaultMessageLimit,
         beforeMessageDate: String? = nil,
+        beforeMessageCursor: String? = nil,
         verifyAgainstStoredMessages: Bool = false
     ) async throws -> [JourneyEvent] {
         let query: [String: String?] = [
@@ -29,6 +30,7 @@ struct JourneyService: Sendable {
             "chatMessagesOnly": "true",
             "messageLimit": String(limit),
             "beforeMessageDate": beforeMessageDate,
+            "beforeMessageCursor": beforeMessageCursor,
         ]
         // Ante una página proyectada vacía con historial conocido, esta misma
         // consulta acotada comprueba los mensajes en sus tablas de origen.
@@ -74,7 +76,7 @@ struct JourneyService: Sendable {
         let messages = ChatJourneyParser.buildMessages(contactId: contactId, events: events, appBaseURL: appBaseURL)
         return ChatConversationPage(
             messages: messages,
-            hasOlderMessages: messages.count >= limit
+            hasOlderMessages: Self.nextHistoryCursor(in: events, limit: limit) != nil
         )
     }
 
@@ -106,19 +108,27 @@ struct JourneyService: Sendable {
         )
     }
 
-    /// Fecha del mensaje más viejo cargado para paginar hacia atrás
-    /// (excluye programados y mensajes `system`, RN
-    /// `getOldestNativeConversationMessageDate`).
-    static func oldestMessageDate(in messages: [ChatMessage]) -> String? {
-        var oldest: (date: Date, raw: String)?
-        for message in messages {
-            guard !message.isScheduled, message.direction != .system else { continue }
-            guard let parsed = message.parsedDate else { continue }
-            if oldest == nil || parsed < oldest!.date {
-                oldest = (parsed, message.date)
-            }
-        }
-        return oldest?.raw
+    struct ConversationCursor: Equatable, Sendable {
+        let date: String
+        let key: String?
+    }
+
+    /// El backend ordena de más antiguo a más reciente por el cursor de origen.
+    /// El borde de la página cruda puede ser una reacción y conserva microsegundos
+    /// que el timestamp visible de la burbuja no contiene.
+    static func nextHistoryCursor(
+        in events: [JourneyEvent],
+        limit: Int = defaultMessageLimit,
+        preceding requestedCursor: ConversationCursor? = nil
+    ) -> ConversationCursor? {
+        guard limit > 0, events.count >= limit else { return nil }
+        let boundary: ConversationCursor? = events.lazy.compactMap { event in
+            let date = event.cursorDate ?? event.date
+            guard let date, !date.isEmpty else { return nil }
+            return ConversationCursor(date: date, key: event.cursorKey)
+        }.first
+        guard boundary != requestedCursor else { return nil }
+        return boundary
     }
 
     /// Merge de una página antigua con lo ya cargado (prepend + dedupe por id

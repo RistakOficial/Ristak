@@ -11,16 +11,20 @@ import Foundation
 struct JourneyEvent: Decodable, Sendable {
     let type: String
     let date: String?
+    let cursorDate: String?
+    let cursorKey: String?
     let data: [String: RistakJSONValue]
 
     enum CodingKeys: String, CodingKey {
-        case type, date, data
+        case type, date, cursorDate, cursorKey, data
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         type = container.flexibleString(forKey: .type) ?? ""
         date = container.flexibleString(forKey: .date)
+        cursorDate = container.flexibleString(forKey: .cursorDate)
+        cursorKey = container.flexibleString(forKey: .cursorKey)
         if let object = try? container.decodeIfPresent([String: RistakJSONValue].self, forKey: .data) {
             data = object
         } else {

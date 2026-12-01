@@ -35,11 +35,11 @@ actor ChatRecentConversationLoader {
 
     init() {
         fetchOperation = { contactID, limit, service in
+            let appBaseURL = await service.currentBaseURL()
             let events = try await service.fetchConversationEvents(
                 contactId: contactID,
                 limit: limit
             )
-            let appBaseURL = await service.currentBaseURL()
             return ChatRecentConversationPayload(events: events, appBaseURL: appBaseURL)
         }
     }
@@ -68,8 +68,8 @@ actor ChatRecentConversationLoader {
         // Cada consumidor tiene su propia continuación. Cancelar una ventana de
         // background la libera inmediatamente; el request compartido sólo se
         // cancela cuando ya no queda ningún consumidor legítimo.
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+        let payload = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ChatRecentConversationPayload, Error>) in
                 registerWaiter(
                     continuation,
                     waiterID: waiterID,
@@ -84,6 +84,11 @@ actor ChatRecentConversationLoader {
                 await self.cancelWaiter(waiterID: waiterID, key: key)
             }
         }
+        guard await service.client.currentConfigurationGeneration == generation else {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+        return payload
     }
 
     private func registerWaiter(

@@ -10,7 +10,7 @@ import UIKit
 /// - Ids ESTABLES de `ChatJourneyParser` y merges identity-preserving: un poll
 ///   sin cambios es no-op de render (memoria del proyecto: jamás reemplazar el
 ///   array si es igual, jamás ids por índice).
-/// - Paginación hacia atrás con `beforeMessageDate` + merge por id.
+/// - Paginación hacia atrás con el cursor compuesto del servidor y merge por id.
 /// - SSE como ruta normal; polling de reconciliación a 25 s únicamente mientras
 ///   el stream está desconectado.
 /// - Envíos optimistas con `externalId` idempotente y reconciliación con la
@@ -136,13 +136,15 @@ final class ConversationViewModel {
     private(set) var accessDenied = false
     private(set) var blocksCachedHistory = false
     private(set) var isShowingCachedData = false
-    /// La lectura del fallback local corre una sola vez por hilo.
-    private var threadCacheHydrated = false
-    private var cachedThreadFallback: [ChatMessage] = []
-    private var cachedThreadMarkerFallback: [ConversationActivityMarker] = []
-    private var threadCacheFallbackTask: Task<Void, Never>?
-    private var threadCacheFallbackTaskID: UUID?
-    private var initialFreshResponseResolved = false
+    /// Invalida lecturas y escrituras del ciclo anterior al dejar el hilo.
+    @ObservationIgnored private var visibilityGeneration: UInt64 = 0
+    @ObservationIgnored private var threadNamespace: RistakSnapshotCache.NamespaceToken?
+    @ObservationIgnored private var initialLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var silentRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var catalogTask: Task<Void, Never>?
+    @ObservationIgnored private var threadMetadataTask: Task<Void, Never>?
+    private var needsScheduledRefresh = false
+    private var lastScheduledFetch: Date?
 
     /// Backpressure compartido por SSE, push, fallback y envíos. Una ráfaga puede
     /// confirmar una vez después del request en vuelo, pero nunca crear un loop
@@ -155,8 +157,8 @@ final class ConversationViewModel {
 
     private(set) var hasOlderMessages = false
     private(set) var isLoadingOlder = false
-    private var oldestPageExhausted = false
-    private var lastOlderRequestAt: Date?
+    private var historyCursor: JourneyService.ConversationCursor?
+    @ObservationIgnored private var olderPageTask: Task<Void, Never>?
 
     /// Tick para countdowns de programados (se refresca cada 30 s si hay).
     private(set) var scheduledTickNow = Date()
@@ -284,153 +286,122 @@ final class ConversationViewModel {
     // MARK: - Carga inicial / refresh
 
     func loadInitial() async {
-        guard !hasLoadedOnce else { return }
-        realtimeBootstrapGate.beginInitialAttempt()
-        let performanceSpan = RistakObservability.begin(.conversationInitialLoad)
-        var performanceOutcome: RistakPerformanceOutcome = .failed
-        var performanceSpanFinished = false
-        var allowsSilentRecovery = false
-        if !timeline.isEmpty {
-            performanceSpan.finish(
-                outcome: .success,
-                itemCount: combinedMessages.count
-            )
-            performanceSpanFinished = true
+        let generation = visibilityGeneration
+        guard isCurrentThread(generation), !accessDenied else { return }
+        guard !hasLoadedOnce else {
+            loadCatalogIfNeeded(generation: generation)
+            refreshThreadMetadata()
+            return
         }
-        // Live-first: prepara el snapshot sin publicarlo. La red arranca ya y la
-        // copia local sólo se revela tras la gracia o ante un fallo.
-        prepareThreadCacheFallback()
-        // Robot del header al instante desde caché (idempotente vs. el hidrato
-        // del init). La revalidación de red sigue corriendo abajo.
-        hydrateAgentStatesFromCache()
-        loadErrorMessage = nil
-        accessDenied = false
-        scheduleThreadCacheFallback()
 
-        // Nada de esto depende de la conversación: se lanza EN PARALELO para que
-        // un journey lento no deje al composer sin números/canales durante el
-        // bootstrap. Los catálogos son GET locales; no consultan Meta.
-        async let conversationTask: Void = loadConversation(reset: true)
-        async let agentTask: Void = loadAgentStates()
-        async let contactTask: Void = hydrateContactDetail()
-        async let statusTask: Void = loadWhatsAppStatus()
-        async let highLevelTask: Void = loadHighLevelChannels()
+        if initialLoadTask == nil {
+            restoreThreadCache()
+            initialLoadTask = Task { [weak self] in
+                await self?.performInitialLoad(generation: generation)
+            }
+        }
+        guard let task = initialLoadTask else { return }
+        loadCatalogIfNeeded(generation: generation)
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func performInitialLoad(generation: UInt64) async {
+        guard isCurrentThread(generation), !Task.isCancelled else {
+            if visibilityGeneration == generation { initialLoadTask = nil }
+            return
+        }
+        realtimeBootstrapGate.beginInitialAttempt()
+        let span = RistakObservability.begin(.conversationInitialLoad)
+        var outcome: RistakPerformanceOutcome = .failed
+        var allowsSilentRecovery = false
+        defer {
+            span.finish(outcome: outcome, itemCount: combinedMessages.count)
+            if visibilityGeneration == generation { initialLoadTask = nil }
+        }
 
         do {
-            try await conversationTask
+            try await loadConversation(reset: true, generation: generation)
             hasLoadedOnce = true
             allowsSilentRecovery = true
-            performanceOutcome = .success
-        } catch let error as RistakAPIError {
-            if error.deniesThreadAccess {
-                cancelThreadCacheFallback()
-                accessDenied = true
-                performanceOutcome = .unavailable
-            } else {
-                allowsSilentRecovery = error.allowsThreadRecovery
-                if allowsSilentRecovery {
-                    _ = revealThreadCacheFallback()
-                } else {
-                    blocksCachedHistory = true
-                    cancelThreadCacheFallback()
-                }
-                loadErrorMessage = error.message
-                if error.kind == .network || error.kind == .starting || error.kind == .notConfigured {
-                    performanceOutcome = .unavailable
-                }
-            }
-        } catch is CancellationError {
-            performanceOutcome = .cancelled
-        } catch {
-            _ = revealThreadCacheFallback()
-            allowsSilentRecovery = true
-            loadErrorMessage = "No se pudo cargar la conversación."
-        }
-
-        if !performanceSpanFinished {
-            performanceSpan.finish(
-                outcome: performanceOutcome,
-                itemCount: combinedMessages.count
-            )
-        }
-
-        // El GET principal ya terminó. Un error de red no deja el gate muerto:
-        // libera SSE/poll para que el chat se recupere solo. Acceso denegado y
-        // cancelación sí permanecen cerrados.
-        let shouldDrainBootstrapRefresh = realtimeBootstrapGate.finishInitialAttempt(
-            allowsSilentRecovery: allowsSilentRecovery && !Task.isCancelled
-        )
-        realtimePollingPolicy.needsInitialRecovery = allowsSilentRecovery && !hasLoadedOnce && !Task.isCancelled
-        reconcileFallbackPolling()
-        if hasLoadedOnce, !Task.isCancelled {
+            outcome = .success
             markRead()
-        }
-        if shouldDrainBootstrapRefresh {
-            Task { [weak self] in
-                await self?.refreshSilently()
+        } catch is CancellationError {
+            outcome = .cancelled
+            return
+        } catch {
+            guard isCurrentThread(generation), !Task.isCancelled else {
+                outcome = .cancelled
+                return
             }
-        } else if !hasLoadedOnce,
-                  allowsSilentRecovery,
-                  realtimePollingPolicy.isConnected,
-                  !Task.isCancelled {
-            // La conexión inicial no duplica un GET exitoso. Si ese GET falló,
-            // tampoco puede dejar el hilo muerto con SSE sano y sin fallback.
-            Task { [weak self] in
-                await self?.refreshSilently()
+            allowsSilentRecovery = applyLoadError(error)
+            if let apiError = error as? RistakAPIError,
+               apiError.deniesThreadAccess || apiError.kind == .network
+                || apiError.kind == .starting || apiError.kind == .notConfigured {
+                outcome = .unavailable
             }
         }
 
-        // Espera SIEMPRE las tareas hijas ya en vuelo (aunque la conversación
-        // falle) para no dejarlas colgadas y para resolver el canal con el mejor
-        // catálogo disponible/cacheado.
-        _ = await (agentTask, contactTask, statusTask, highLevelTask)
-        resolveDefaultChannelIfNeeded()
+        let shouldRefresh = realtimeBootstrapGate.finishInitialAttempt(
+            allowsSilentRecovery: allowsSilentRecovery
+        )
+        realtimePollingPolicy.needsInitialRecovery = allowsSilentRecovery && !hasLoadedOnce
+        reconcileFallbackPolling()
+        refreshThreadMetadata()
+        if shouldRefresh || (!hasLoadedOnce && allowsSilentRecovery && realtimePollingPolicy.isConnected) {
+            requestSilentRefresh()
+        }
     }
 
     func retryInitialLoad() {
-        // Un toque mientras el ticker o SSE recupera el hilo comparte su GET.
         if realtimeBootstrapGate.initialAttemptFinished {
-            Task { await refreshSilently() }
+            requestSilentRefresh()
         } else {
-            Task { await loadInitial() }
+            Task { [weak self] in await self?.loadInitial() }
         }
     }
 
-    /// Reconciliación silenciosa de SSE / push / fallback. Nunca alerta ni muestra
-    /// spinner. Una ráfaga admite como máximo el request actual + un follow-up;
-    /// esto conserva el evento que llegó a media respuesta sin caer en un loop de
-    /// GETs completos cuando la red tarda más que los nudges.
+    /// Comparte el mismo GET con SSE, push y poll. El pull-to-refresh puede
+    /// esperar la ráfaga, pero el lector de SSE sigue procesando nuevos frames.
     func refreshSilently() async {
-        guard !accessDenied else { return }
-        // Antes de que termine el primer intento, guarda el nudge en el mismo
-        // gate de SSE. Al terminar se drena exactamente una vez.
+        requestSilentRefresh()
+        await silentRefreshTask?.value
+    }
+
+    private func requestSilentRefresh() {
+        let generation = visibilityGeneration
+        guard isCurrentThread(generation), !isScenePaused, !accessDenied else { return }
         guard realtimeBootstrapGate.receiveVisibleThreadEvent() else { return }
         guard refreshBurstGate.beginOrQueue() else { return }
-        await performSilentRefreshBurst()
+        startSilentRefresh(generation: generation)
     }
 
-    /// Ejecuta la parte adquirida del burst: request primario + un follow-up
-    /// inmediato como máximo. Si ensuciaron ese follow-up, agenda un trailing
-    /// coalescido en vez de borrar el nudge o entrar en un loop apretado.
-    private func performSilentRefreshBurst() async {
-        await performSilentRefreshOnce()
-        if !Task.isCancelled,
-           !accessDenied,
-           refreshBurstGate.consumeFollowUp() {
-            await performSilentRefreshOnce()
+    private func startSilentRefresh(generation: UInt64) {
+        silentRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performSilentRefreshBurst(generation: generation)
+            if self.visibilityGeneration == generation { self.silentRefreshTask = nil }
         }
+    }
+
+    private func performSilentRefreshBurst(generation: UInt64) async {
+        await performSilentRefreshOnce(generation: generation)
+        guard isCurrentThread(generation), !Task.isCancelled else { return }
+        if !accessDenied, !isScenePaused, refreshBurstGate.consumeFollowUp() {
+            await performSilentRefreshOnce(generation: generation)
+        }
+        guard isCurrentThread(generation), !Task.isCancelled else { return }
 
         let needsTrailing = refreshBurstGate.finishBurst()
-        if needsTrailing, !accessDenied, !Task.isCancelled {
+        if needsTrailing, !accessDenied, !isScenePaused {
             scheduleTrailingRefresh()
         } else if needsTrailing {
             refreshBurstGate.cancelCooldown()
         }
-
-        // El estado del agente puede cambiar por detrás (el bot responde, marca
-        // objetivo, otro dispositivo lo pausa): refréscalo junto al fallback/SSE para
-        // que el header y el banner no se queden pegados. Throttled y sin bloquear.
-        Task { await refreshAgentStatesIfStale() }
+        refreshThreadMetadata()
     }
 
     private func scheduleTrailingRefresh() {
@@ -454,12 +425,13 @@ final class ConversationViewModel {
             self.trailingRefreshTask = nil
             self.trailingRefreshTaskID = nil
             guard !Task.isCancelled,
-                  !self.accessDenied,
+                  self.isCurrentThread(self.visibilityGeneration),
+                  !self.isScenePaused, !self.accessDenied,
                   self.refreshBurstGate.beginTrailingRefresh() else {
                 self.refreshBurstGate.cancelCooldown()
                 return
             }
-            await self.performSilentRefreshBurst()
+            self.startSilentRefresh(generation: self.visibilityGeneration)
         }
     }
 
@@ -470,124 +442,76 @@ final class ConversationViewModel {
         refreshBurstGate.cancelCooldown()
     }
 
-    private func performSilentRefreshOnce() async {
+    private func performSilentRefreshOnce(generation: UInt64) async {
+        guard isCurrentThread(generation), !Task.isCancelled else { return }
         let isBootstrapRecovery = !hasLoadedOnce
-        async let contactTask: Void = hydrateContactDetail()
         do {
-            try await loadConversation(reset: isBootstrapRecovery)
+            try await loadConversation(reset: isBootstrapRecovery, generation: generation)
             if isBootstrapRecovery {
                 hasLoadedOnce = true
-                loadErrorMessage = nil
                 realtimePollingPolicy.needsInitialRecovery = false
                 reconcileFallbackPolling()
                 markRead()
             }
-        } catch let error as RistakAPIError {
-            if error.deniesThreadAccess {
-                accessDenied = true
-                loadErrorMessage = error.message
-                realtimePollingPolicy.needsInitialRecovery = false
-                reconcileFallbackPolling()
-            } else if !error.allowsThreadRecovery {
-                hasLoadedOnce = false
-                blocksCachedHistory = true
-                loadErrorMessage = error.message
-                realtimePollingPolicy.needsInitialRecovery = false
-                reconcileFallbackPolling()
-            } else if isBootstrapRecovery {
-                loadErrorMessage = error.message
-                realtimePollingPolicy.needsInitialRecovery = true
-                reconcileFallbackPolling()
-            }
         } catch is CancellationError {
-            // La pantalla salió o la sesión cambió; el caller cierra el gate.
+            return
         } catch {
-            // Silencioso: el próximo SSE/fallback vuelve a intentar.
+            guard isCurrentThread(generation), !Task.isCancelled else { return }
+            let allowsRecovery = applyLoadError(error)
+            realtimePollingPolicy.needsInitialRecovery = allowsRecovery && isBootstrapRecovery
+            reconcileFallbackPolling()
         }
-        _ = await contactTask
     }
 
-    /// El POST aceptado ya deja la burbuja optimista y la fila de bandeja en su
-    /// estado correcto. La descarga autoritativa corre aparte para no mantener
-    /// `isSending` ni el composer bloqueados durante otra vuelta de red.
+    /// Un POST aceptado conserva su burbuja local mientras el hilo confirma.
     private func scheduleServerReconciliation() {
-        Task { [weak self] in
-            await self?.refreshSilently()
-        }
+        requestSilentRefresh()
     }
 
-    /// Carga del hilo: página reciente + programados (+ activity read-path
-    /// ligero, throttled 30 s para markers).
-    private func loadConversation(reset: Bool) async throws {
-        let needsMarkers = reset || lastActivityFetch == nil
-            || Date().timeIntervalSince(lastActivityFetch!) > 30
+    private func applyLoadError(_ error: Error) -> Bool {
+        let apiError = error as? RistakAPIError
+        if apiError?.deniesThreadAccess == true {
+            accessDenied = true
+            return false
+        }
+        let recoverable = apiError?.allowsThreadRecovery ?? true
+        if !recoverable {
+            hasLoadedOnce = false
+            blocksCachedHistory = true
+        }
+        if !hasLoadedOnce {
+            loadErrorMessage = apiError?.message ?? "No se pudo cargar la conversación."
+        }
+        return recoverable
+    }
 
-        async let recentTask = fetchRecentConversationWithEmptyRecovery()
-        async let scheduledTask = fetchScheduledSafely()
-        // Los markers (pagos/citas) viven en una SEGUNDA
-        // petición; lánzala EN PARALELO a la de eventos —no en serie después del
-        // primer pintado— para que su inserción quepa en el MISMO relayout y no
-        // reacomode el hilo una vez más al entrar.
-        async let markersTask = fetchMarkersIfNeeded(needsMarkers)
-
-        let recent = try await recentTask
-        try Task.checkCancellation()
-        let events = recent.events
-        let fresh = recent.messages
-        var freshContexts = ConversationTimelineBuilder.buildCommentContexts(from: events)
-
+    /// El GET de mensajes es la ruta crítica, incluso cuando confirma un hilo
+    /// vacío. Programados, actividad, catálogos y detalles tienen su propia carga.
+    private func loadConversation(reset: Bool, generation: UInt64) async throws {
+        let recent = try await fetchRecentConversationWithEmptyRecovery(generation: generation)
+        guard isCurrentThread(generation), !Task.isCancelled else { throw CancellationError() }
+        var freshContexts = ConversationTimelineBuilder.buildCommentContexts(from: recent.events)
         let replacesPrevious = ConversationPagePolicy.replacesPreviousMessages(
             isInitialLoad: reset, verifiedEmpty: recent.verifiedEmpty
         )
         let merged: [ChatMessage]
         if replacesPrevious {
-            merged = fresh
-            oldestPageExhausted = fresh.count < JourneyService.defaultMessageLimit
+            merged = recent.messages
+            historyCursor = JourneyService.nextHistoryCursor(in: recent.events)
+            hasOlderMessages = historyCursor != nil
         } else {
-            merged = ChatJourneyParser.mergeById(serverMessages + fresh)
-        }
-
-        if !replacesPrevious {
+            merged = ChatJourneyParser.mergeById(serverMessages + recent.messages)
             freshContexts.merge(commentContexts) { fresh, _ in fresh }
         }
-
-        // Primer pintado: los mensajes visibles no deben esperar al journey
-        // completo ni a programados. En un contacto sin caché esta suspensión
-        // permite que SwiftUI pinte el hilo apenas responde `/conversation`.
-        if recent.verifiedEmpty {
-            // Puede que el snapshot aún no se hubiera revelado y por tanto
-            // applyServerMessages([], ...) sea un no-op. Retíralo también del disco.
-            if serverMessages.isEmpty, !cachedThreadFallback.isEmpty, let permit = recent.writePermit {
-                ChatThreadSnapshotCache.save([], contactID: contactID, using: permit)
-            }
-            cachedThreadFallback = []
+        let emptySnapshotNeedsWrite = recent.verifiedEmpty && serverMessages.isEmpty
+        applyServerMessages(merged, contexts: freshContexts, cacheWritePermit: recent.writePermit)
+        if emptySnapshotNeedsWrite, let permit = recent.writePermit {
+            // Persiste el vacío autoritativo aunque la pantalla ya estuviera vacía.
+            ChatThreadSnapshotCache.save([], contactID: contactID, using: permit)
         }
-        applyServerMessages(
-            merged,
-            contexts: freshContexts,
-            cacheWritePermit: recent.writePermit
-        )
-        acceptFreshConversationResponse()
-        hasOlderMessages = !oldestPageExhausted && serverMessages.count >= JourneyService.defaultMessageLimit
-        await Task.yield()
-
-        // Los datos secundarios ya estaban en vuelo en paralelo. Se aplican
-        // después del primer frame para que pagos/citas/programados completen el
-        // timeline sin bloquear la conversación principal.
-        let scheduled = await scheduledTask
-        let freshMarkers = await markersTask
-        try Task.checkCancellation()
-
-        if needsMarkers, let markers = freshMarkers {
-            lastActivityFetch = Date()
-            if markers != activityMarkers {
-                activityMarkers = markers
-                persistThreadMarkers()
-            }
-        }
-
-        applyScheduled(scheduled)
-        rebuildTimeline()
+        blocksCachedHistory = false
+        loadErrorMessage = nil
+        isShowingCachedData = false
     }
 
     private struct RecentConversationResult {
@@ -599,17 +523,16 @@ final class ConversationViewModel {
 
     /// Solo un vacío que contradice mensajes conocidos requiere contrastar la
     /// proyección con la página de mensajes de origen. Ambas lecturas son acotadas.
-    private func fetchRecentConversationWithEmptyRecovery() async throws -> RecentConversationResult {
-        let permit = ChatThreadSnapshotCache.beginWrite(contactID: contactID)
+    private func fetchRecentConversationWithEmptyRecovery(generation: UInt64) async throws -> RecentConversationResult {
+        let permit = ChatThreadSnapshotCache.beginWrite(contactID: contactID, ifCurrent: threadNamespace)
         let payload = try await ChatRecentConversationLoader.shared.load(contactID: contactID)
-        try Task.checkCancellation()
+        guard isCurrentThread(generation), !Task.isCancelled else { throw CancellationError() }
         let messages = ChatJourneyParser.buildMessages(
             contactId: contactID, events: payload.events, appBaseURL: payload.appBaseURL
         )
         let seedHasMessages = (seedContact?.messageCount ?? 0) > 0
             || seedContact?.lastMessageDate != nil || seedContact?.lastMessageText.isEmpty == false
-        let historyExpected = !serverMessages.isEmpty
-            || (!hasLoadedOnce && (!cachedThreadFallback.isEmpty || seedHasMessages))
+        let historyExpected = !serverMessages.isEmpty || (!hasLoadedOnce && seedHasMessages)
         guard ConversationPagePolicy.needsSourceVerification(
             pageIsEmpty: messages.isEmpty, historyExpected: historyExpected
         ) else {
@@ -620,7 +543,7 @@ final class ConversationViewModel {
         let events = try await journeyService.fetchConversationEvents(
             contactId: contactID, verifyAgainstStoredMessages: true
         )
-        try Task.checkCancellation()
+        guard isCurrentThread(generation), !Task.isCancelled else { throw CancellationError() }
         let stored = ChatJourneyParser.buildMessages(
             contactId: contactID, events: events, appBaseURL: payload.appBaseURL
         )
@@ -642,62 +565,21 @@ final class ConversationViewModel {
         return ConversationTimelineBuilder.buildMarkers(from: events, formatters: formatters)
     }
 
-    /// Prepara el hilo guardado sin publicarlo. No marca `hasLoadedOnce`: la
-    /// petición viva conserva autoridad sobre el primer paint.
-    private func prepareThreadCacheFallback() {
-        guard !threadCacheHydrated, serverMessages.isEmpty,
-              RistakSnapshotCache.shared.namespaceToken() != nil else { return }
-        threadCacheHydrated = true
-        cachedThreadFallback = ChatThreadSnapshotCache.load(contactID: contactID)
-        cachedThreadMarkerFallback = ChatThreadSnapshotCache.loadMarkers(contactID: contactID)
-    }
-
-    private func scheduleThreadCacheFallback() {
-        cancelThreadCacheFallback()
-        initialFreshResponseResolved = false
-        guard !cachedThreadFallback.isEmpty else { return }
-        let taskID = UUID()
-        threadCacheFallbackTaskID = taskID
-        threadCacheFallbackTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: ChatLiveFirstCachePolicy.fallbackGrace)
-            } catch {
-                return
-            }
-            guard let self,
-                  self.threadCacheFallbackTaskID == taskID else { return }
-            _ = self.revealThreadCacheFallback()
-        }
-    }
-
-    @discardableResult
-    private func revealThreadCacheFallback() -> Bool {
-        guard !blocksCachedHistory, ChatLiveFirstCachePolicy.shouldReveal(
-            hasCachedData: !cachedThreadFallback.isEmpty,
-            freshResolved: initialFreshResponseResolved,
-            requestIsCurrent: !hasLoadedOnce,
-            isCancelled: Task.isCancelled
-        ) else { return false }
-        cancelThreadCacheFallback()
-        serverMessages = cachedThreadFallback
-        activityMarkers = cachedThreadMarkerFallback
+    /// El snapshot ya vive en memoria bajo la cuenta activa. Pinta los mensajes
+    /// guardados en la primera apertura y revalida en paralelo con la red.
+    private func restoreThreadCache() {
+        guard !blocksCachedHistory, threadNamespace != nil, serverMessages.isEmpty else { return }
+        let cached = ChatThreadSnapshotCache.load(contactID: contactID)
+        guard !cached.isEmpty else { return }
+        serverMessages = cached
+        activityMarkers = ChatThreadSnapshotCache.loadMarkers(contactID: contactID)
         isShowingCachedData = true
         rebuildCombined()
-        return true
     }
 
-    private func acceptFreshConversationResponse() {
-        initialFreshResponseResolved = true
-        blocksCachedHistory = false
-        loadErrorMessage = nil
-        cancelThreadCacheFallback()
-        isShowingCachedData = false
-    }
-
-    private func cancelThreadCacheFallback() {
-        threadCacheFallbackTask?.cancel()
-        threadCacheFallbackTask = nil
-        threadCacheFallbackTaskID = nil
+    private func isCurrentThread(_ generation: UInt64) -> Bool {
+        pollingStarted && generation == visibilityGeneration
+            && threadNamespace == RistakSnapshotCache.shared.namespaceToken()
     }
 
     /// Guarda los markers de actividad para que el próximo arranque del hilo los
@@ -742,7 +624,8 @@ final class ConversationViewModel {
     private func applyServerMessages(
         _ messages: [ChatMessage],
         contexts: [String: CommentPostContext],
-        cacheWritePermit: ChatThreadSnapshotCache.WritePermit? = nil
+        cacheWritePermit: ChatThreadSnapshotCache.WritePermit? = nil,
+        followsNewMessages: Bool = true
     ) {
         let messagesChanged = messages != serverMessages
         let contextsChanged = contexts != commentContexts
@@ -754,7 +637,7 @@ final class ConversationViewModel {
         // borrar el globo optimista.
         guard messagesChanged || contextsChanged || !optimisticMessages.isEmpty else { return }
 
-        let previousLatest = combinedMessages.last?.id
+        let previousLatest = combinedMessages.last(where: { !$0.isScheduled })?.id
 
         if messagesChanged {
             serverMessages = messages
@@ -768,7 +651,8 @@ final class ConversationViewModel {
         rebuildCombined()
 
         // Auto-revelar solo si el usuario ya está pegado abajo.
-        if let latest = combinedMessages.last?.id, latest != previousLatest, isNearBottom {
+        if followsNewMessages, let latest = combinedMessages.last(where: { !$0.isScheduled })?.id,
+           latest != previousLatest, isNearBottom {
             scrollToBottomSignal &+= 1
         }
     }
@@ -963,39 +847,60 @@ final class ConversationViewModel {
     // MARK: - Paginación hacia atrás
 
     func loadOlderIfNeeded() {
-        guard hasLoadedOnce, hasOlderMessages, !isLoadingOlder else { return }
-        if let last = lastOlderRequestAt, Date().timeIntervalSince(last) < 1.0 { return }
-        lastOlderRequestAt = Date()
-        Task { await loadOlder() }
+        let generation = visibilityGeneration
+        guard isCurrentThread(generation), !accessDenied, hasLoadedOnce,
+              olderPageTask == nil, let cursor = historyCursor else { return }
+        isLoadingOlder = true
+        olderPageTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.visibilityGeneration == generation {
+                    self.olderPageTask = nil
+                    self.isLoadingOlder = false
+                }
+            }
+            await self.loadOlder(startingAt: cursor, generation: generation)
+        }
     }
 
-    private func loadOlder() async {
-        guard let before = JourneyService.oldestMessageDate(in: serverMessages) else { return }
-        isLoadingOlder = true
-        defer { isLoadingOlder = false }
+    private func loadOlder(startingAt initialCursor: JourneyService.ConversationCursor, generation: UInt64) async {
+        var cursor = initialCursor
+        // Una página puede contener sólo reacciones a burbujas ya visibles.
+        // Una búsqueda acotada evita que el borde quede atascado en esa página.
+        for _ in 0..<3 {
+            do {
+                let events = try await journeyService.fetchConversationEvents(
+                    contactId: contactID,
+                    beforeMessageDate: cursor.date,
+                    beforeMessageCursor: cursor.key
+                )
+                let appBaseURL = await journeyService.currentBaseURL()
+                guard isCurrentThread(generation), !Task.isCancelled, !accessDenied,
+                      historyCursor == cursor else { return }
 
-        let anchorID = serverMessages.first?.id
-
-        do {
-            let events = try await journeyService.fetchConversationEvents(
-                contactId: contactID,
-                limit: JourneyService.defaultMessageLimit,
-                beforeMessageDate: before
-            )
-            let appBaseURL = await journeyService.currentBaseURL()
-            let older = ChatJourneyParser.buildMessages(contactId: contactID, events: events, appBaseURL: appBaseURL)
-            if older.count < JourneyService.defaultMessageLimit {
-                oldestPageExhausted = true
-                hasOlderMessages = false
+                historyCursor = JourneyService.nextHistoryCursor(in: events, preceding: cursor)
+                hasOlderMessages = historyCursor != nil
+                let older = ChatJourneyParser.buildMessages(contactId: contactID, events: events, appBaseURL: appBaseURL)
+                if !older.isEmpty {
+                    var contexts = ConversationTimelineBuilder.buildCommentContexts(from: events)
+                    contexts.merge(commentContexts) { _, current in current }
+                    let merged = JourneyService.mergeOlderPage(existing: serverMessages, older: older)
+                    let anchorID = dayGroups.first?.items.first?.id
+                    applyServerMessages(merged, contexts: contexts, followsNewMessages: false)
+                    if let anchorID,
+                       let newFirstID = dayGroups.first?.items.first?.id,
+                       newFirstID != anchorID,
+                       timeline.contains(where: { $0.id == anchorID }) {
+                        pendingScrollAnchorID = anchorID
+                        return
+                    }
+                }
+                guard let next = historyCursor else { return }
+                cursor = next
+            } catch {
+                // Conserva tanto el contenido visible como el cursor reintentable.
+                return
             }
-            guard !older.isEmpty else { return }
-            var contexts = ConversationTimelineBuilder.buildCommentContexts(from: events)
-            contexts.merge(commentContexts) { older, current in current }
-            let merged = JourneyService.mergeOlderPage(existing: serverMessages, older: older)
-            pendingScrollAnchorID = anchorID
-            applyServerMessages(merged, contexts: contexts)
-        } catch {
-            // En error de red se reintenta después (paridad RN).
         }
     }
 
@@ -1008,6 +913,9 @@ final class ConversationViewModel {
     }
 
     func startPolling() {
+        if !pollingStarted {
+            threadNamespace = RistakSnapshotCache.shared.namespaceToken()
+        }
         pollingStarted = true
         startRealtime()
         reconcileFallbackPolling()
@@ -1015,14 +923,28 @@ final class ConversationViewModel {
     }
 
     func stopPolling() {
+        visibilityGeneration &+= 1
         pollingStarted = false
+        initialLoadTask?.cancel()
+        initialLoadTask = nil
+        silentRefreshTask?.cancel()
+        silentRefreshTask = nil
+        catalogTask?.cancel()
+        catalogTask = nil
+        threadMetadataTask?.cancel()
+        threadMetadataTask = nil
+        olderPageTask?.cancel()
+        olderPageTask = nil
+        isLoadingOlder = false
+        pendingScrollAnchorID = nil
+        refreshBurstGate.reset()
+        needsScheduledRefresh = false
         fallbackPollingScheduled = false
         clock.cancelAll()
         cancelTrailingRefresh()
         stopRealtime()
         scheduledTickTask?.cancel()
         scheduledTickTask = nil
-        cancelThreadCacheFallback()
         attachmentPreparationTasks.values.forEach { $0.cancel() }
         attachmentPreparationTasks.removeAll()
         attachmentPreparationCount = 0
@@ -1068,7 +990,7 @@ final class ConversationViewModel {
                         transition: transition,
                         initialAttemptFinished: self.realtimeBootstrapGate.initialAttemptFinished
                     ) {
-                        await self.refreshSilently()
+                        self.requestSilentRefresh()
                     }
                 case .disconnected:
                     _ = self.setRealtimeConnected(false)
@@ -1087,7 +1009,7 @@ final class ConversationViewModel {
                         conversationIsVisible: belongsToVisibleThread
                     ))
                     if shouldReconcileConnection || belongsToVisibleThread {
-                        await self.refreshSilently()
+                        self.requestSilentRefresh()
                     }
                 case .dataChanged(let payload):
                     // Igual que `chat_message`, un cambio de datos confirma que
@@ -1099,8 +1021,12 @@ final class ConversationViewModel {
                             transition: transition,
                             initialAttemptFinished: self.realtimeBootstrapGate.initialAttemptFinished
                         )
-                    if shouldReconcileConnection || payload.contactId == self.contactID {
-                        await self.refreshSilently()
+                    if payload.contactId == self.contactID,
+                       payload.domains.contains("scheduled_messages") {
+                        self.refreshThreadMetadata(forceScheduled: true)
+                    }
+                    if shouldReconcileConnection {
+                        self.requestSilentRefresh()
                     }
                 }
             }
@@ -1166,7 +1092,7 @@ final class ConversationViewModel {
     /// Nudge de push en foreground (NotificationRouter).
     func handleForegroundNudge(contactID nudgeContactID: String?) {
         guard nudgeContactID == nil || nudgeContactID == contactID else { return }
-        Task { await refreshSilently() }
+        requestSilentRefresh()
     }
 
     private func updateScheduledTicker() {
@@ -1187,8 +1113,68 @@ final class ConversationViewModel {
 
     // MARK: - Hidratación secundaria
 
-    private func hydrateContactDetail() async {
-        if let detail = try? await contactsService.fetchContact(id: contactID, warmProfilePictures: true) {
+    private func loadCatalogIfNeeded(generation: UInt64) {
+        guard catalogTask == nil, !channelResolved else { return }
+        hydrateAgentStatesFromCache()
+        catalogTask = Task { [weak self] in
+            guard let self else { return }
+            async let agent: Void = self.loadAgentStates()
+            async let contact: Void = self.hydrateContactDetail(warmProfilePictures: true)
+            async let whatsapp: Void = self.loadWhatsAppStatus()
+            async let integrations: Void = self.loadHighLevelChannels()
+            _ = await (agent, contact, whatsapp, integrations)
+            guard self.isCurrentThread(generation), !Task.isCancelled else { return }
+            self.catalogTask = nil
+            self.resolveDefaultChannelIfNeeded()
+        }
+    }
+
+    private func refreshThreadMetadata(forceScheduled: Bool = false) {
+        if forceScheduled { needsScheduledRefresh = true }
+        let generation = visibilityGeneration
+        guard isCurrentThread(generation), hasLoadedOnce, !accessDenied,
+              !isScenePaused, threadMetadataTask == nil else { return }
+
+        let schedule = needsScheduledRefresh || (lastScheduledFetch.map {
+            Date().timeIntervalSince($0) >= 30
+        } ?? true)
+        let markers = lastActivityFetch.map { Date().timeIntervalSince($0) >= 30 } ?? true
+        needsScheduledRefresh = false
+        threadMetadataTask = Task { [weak self] in
+            guard let self else { return }
+            // Los GET secundarios tienen dueño propio. Aun si uno se cuelga,
+            // la siguiente recepción puede reconciliar las burbujas de inmediato.
+            async let scheduled = schedule ? self.fetchScheduledSafely() : nil
+            async let activity = self.fetchMarkersIfNeeded(markers)
+            async let contact: Void = self.catalogTask == nil ? self.hydrateContactDetail() : ()
+            async let agent: Void = self.catalogTask == nil ? self.refreshAgentStatesIfStale() : ()
+            let loadedSchedule = await scheduled
+            guard self.isCurrentThread(generation), !Task.isCancelled, !self.accessDenied else { return }
+            if let loadedSchedule {
+                self.lastScheduledFetch = Date()
+                self.applyScheduled(loadedSchedule)
+            }
+            let loadedActivity = await activity
+            guard self.isCurrentThread(generation), !Task.isCancelled, !self.accessDenied else { return }
+            if let loadedActivity {
+                self.lastActivityFetch = Date()
+                if loadedActivity != self.activityMarkers {
+                    self.activityMarkers = loadedActivity
+                    self.persistThreadMarkers()
+                    self.rebuildTimeline()
+                }
+            }
+            _ = await (contact, agent)
+            guard self.isCurrentThread(generation), !Task.isCancelled else { return }
+            self.threadMetadataTask = nil
+            if self.needsScheduledRefresh { self.refreshThreadMetadata() }
+        }
+    }
+
+    private func hydrateContactDetail(warmProfilePictures: Bool = false) async {
+        if let detail = try? await contactsService.fetchContact(
+            id: contactID, warmProfilePictures: warmProfilePictures
+        ), !Task.isCancelled {
             contactDetail = detail
             if var seed = seedContact,
                let selected = seed.matchedPhone,
@@ -1240,6 +1226,7 @@ final class ConversationViewModel {
             let fresh = try await ConversationLocalCatalogRetry.load {
                 try await WhatsAppNumbersService.status()
             }
+            try Task.checkCancellation()
             whatsAppStatus = fresh
             RistakSnapshotCache.shared.store(
                 SettingsWhatsAppStatusSnapshot(fresh),
@@ -1262,6 +1249,7 @@ final class ConversationViewModel {
             return
         }
 
+        guard !Task.isCancelled else { return }
         let connected = status.isHighLevelConnected
         metaMessengerConnected = status.isMetaMessengerConnected
         metaInstagramConnected = status.isMetaInstagramConnected
@@ -1276,6 +1264,7 @@ final class ConversationViewModel {
             let catalog = try await ConversationLocalCatalogRetry.load {
                 try await IntegrationsService.highLevelPhoneNumbers()
             }
+            try Task.checkCancellation()
             highLevelPhoneNumbers = catalog.phoneNumbers
         } catch {
             // HighLevel sigue conectado. Conserva remitentes conocidos; si no
@@ -1292,7 +1281,7 @@ final class ConversationViewModel {
         // No pises una acción del usuario en vuelo (pausar/tomar/omitir): paridad
         // con refreshAgentStatesIfStale. `applyUpdatedAgentState` ya dejó el estado
         // correcto; un fetch que salió antes traería el estado ANTERIOR.
-        if agentActionInFlight { return }
+        if agentActionInFlight || Task.isCancelled { return }
         agentStates = fresh
         lastAgentStatesFetch = Date()
         persistAgentStatesCache()
@@ -1304,14 +1293,19 @@ final class ConversationViewModel {
     private func refreshAgentStatesIfStale() async {
         if agentActionInFlight { return }
         if let last = lastAgentStatesFetch, Date().timeIntervalSince(last) < 10 { return }
-        guard let fresh = try? await agentService.fetchAllStates(contactId: contactID) else { return }
+        guard let fresh = try? await agentService.fetchAllStates(contactId: contactID),
+              !Task.isCancelled, !agentActionInFlight else { return }
         agentStates = fresh
         lastAgentStatesFetch = Date()
         persistAgentStatesCache()
     }
 
     private func markRead() {
-        Task { try? await chatsService.markChatRead(contactId: contactID) }
+        let generation = visibilityGeneration
+        Task { [weak self] in
+            guard let self, self.isCurrentThread(generation) else { return }
+            _ = try? await self.chatsService.markChatRead(contactId: self.contactID)
+        }
     }
 
     // MARK: - Canal de envío
@@ -3122,6 +3116,6 @@ private extension RistakAPIError {
 
     var allowsThreadRecovery: Bool {
         kind == .network || kind == .starting || kind == .rateLimited
-            || kind == .notConfigured || kind == .server
+            || kind == .notConfigured || kind == .server || kind == .decoding
     }
 }
