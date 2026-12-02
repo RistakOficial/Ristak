@@ -1,6 +1,7 @@
 import React from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Button, Logo } from '@/components/common'
+import { CustomerSupportLink } from '@/components/CustomerSupport/CustomerSupportLink'
 import { syncAuthScopedCachePrincipal } from '@/services/authPrincipalCache'
 import {
   clearRememberedLicenseBlock,
@@ -91,6 +92,9 @@ export const LicenseBlocked: React.FC = () => {
           {paymentRecovery
             ? 'Tu información sigue segura. En cuanto Rebill confirme el cobro, podrás entrar de nuevo con tu misma cuenta.'
             : 'Si crees que esto es un error, escribe al equipo que te dio acceso a Ristak. En cuanto tu suscripción se reactive podrás entrar de nuevo con tu misma cuenta.'}
+          <div className="mt-3">
+            <CustomerSupportLink />
+          </div>
         </div>
       </div>
     </div>

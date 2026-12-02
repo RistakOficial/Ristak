@@ -587,6 +587,23 @@ export async function fetchCentralUrgentNotices() {
   return callLicenseServer('/api/license/urgent-notices', {}, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
 }
 
+export async function fetchCentralSupportConfig() {
+  if (!isLicenseEnforced()) return { enabled: false, whatsappNumber: null }
+  return callLicenseServer('/api/license/support/config', {}, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
+}
+
+export async function fetchCentralSupportThread(actor) {
+  return callLicenseServer('/api/license/support/thread', actor, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
+}
+
+export async function postCentralSupportMessage(actor, message) {
+  return callLicenseServer('/api/license/support/messages', {
+    ...actor,
+    messageId: message.messageId,
+    text: message.text
+  }, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
+}
+
 /** Envía accesos con el correo transaccional central, independiente del módulo Correo. */
 export async function requestPortalUserInvitation({ invitationId, email, token } = {}) {
   try {

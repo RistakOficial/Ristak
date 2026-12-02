@@ -50,6 +50,7 @@ import { Modal } from '@/components/common/Modal'
 import { StorageAlert } from '@/components/common/StorageAlert'
 import { MediaStorageQuotaPrompt } from '@/components/common/MediaStorageQuotaPrompt'
 import { UrgentNoticePopup } from '@/components/UrgentNoticePopup/UrgentNoticePopup'
+import { CustomerSupportWidget } from '@/components/CustomerSupport/CustomerSupportWidget'
 import { AppStartupLoader } from '@/components/common/AppStartupLoader'
 import { MobilePushRegistrationSync } from '@/components/phone/MobilePushRegistrationSync'
 import { PhoneStartupLoader } from '@/components/phone/PhoneStartupLoader'
@@ -1010,6 +1011,7 @@ const AppWithNotifications: React.FC = () => {
         </RouteModuleSuspense>
         <MediaStorageQuotaPrompt />
         <UrgentNoticePopup suspended={modal.isOpen} />
+        <CustomerSupportWidget suspended={modal.isOpen} />
       </BrowserRouter>
       <StorageAlert />
       <ToastContainer toasts={toasts} onClose={removeToast} />

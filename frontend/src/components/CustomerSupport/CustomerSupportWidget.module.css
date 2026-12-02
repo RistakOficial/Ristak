@@ -1,0 +1,85 @@
+.launcher[data-btn] {
+  position: fixed;
+  inset-inline-end: max(1rem, env(safe-area-inset-right));
+  bottom: max(1rem, env(safe-area-inset-bottom));
+  z-index: var(--z-index-popover);
+  min-height: 44px;
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-pop);
+}
+
+.raised[data-btn] {
+  bottom: calc(4.5rem + env(safe-area-inset-bottom));
+}
+
+.thread {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+  min-height: min(14rem, 35dvh);
+  max-height: min(23rem, 44dvh);
+  padding-block: 0.75rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.message {
+  max-width: 90%;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-ctl);
+  background: var(--chat-bubble-inbound);
+  color: var(--chat-bubble-text);
+}
+
+.message[data-direction='customer'] {
+  align-self: flex-end;
+  background: var(--chat-bubble-outbound-neutral);
+}
+
+.messageMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.65rem;
+  color: var(--chat-bubble-meta);
+  font-size: var(--font-size-xs);
+}
+
+.message p {
+  margin: 0.25rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.empty,
+.feedback {
+  color: var(--text-dim);
+  font-size: var(--font-size-sm);
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.composer textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 25dvh;
+  resize: vertical;
+}
+
+.feedback {
+  margin-top: 0.45rem;
+}

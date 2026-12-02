@@ -1,0 +1,103 @@
+import express from 'express'
+import { rateLimit } from 'express-rate-limit'
+import { requireAuth } from '../middleware/authMiddleware.js'
+import {
+  fetchCentralSupportConfig,
+  fetchCentralSupportThread,
+  postCentralSupportMessage
+} from '../services/licenseService.js'
+
+const router = express.Router()
+const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const PHONE_NUMBER = /^\+[1-9]\d{7,14}$/
+const MAX_MESSAGE_LENGTH = 4_000
+
+router.use((_req, res, next) => {
+  res.set('Cache-Control', 'no-store')
+  next()
+})
+router.use(requireAuth)
+router.use((req, res, next) => {
+  // El acceso global de soporte entra con la identidad local del dueño. Ese
+  // acceso se usa para diagnóstico y no para operar el hilo privado del cliente.
+  if (req.user.supportAccess === true) return res.status(403).json({ error: 'El chat de soporte requiere tu sesión de cliente.' })
+  next()
+})
+
+function actorFromSession(user) {
+  return {
+    actorId: String(user.userId),
+    actorName: user.username || user.email || '',
+    actorEmail: user.email || ''
+  }
+}
+
+function supportMessage(message) {
+  if (typeof message?.id !== 'string' || typeof message?.text !== 'string' ||
+      !['customer', 'support'].includes(message.direction) ||
+      typeof message.createdAt !== 'string' || !Number.isFinite(Date.parse(message.createdAt))) return null
+  return {
+    id: message.id,
+    direction: message.direction,
+    text: message.text,
+    createdAt: message.createdAt
+  }
+}
+
+function centralFailure(res, error) {
+  if (error?.status === 429) {
+    return res.status(429).json({ error: 'Espera un momento antes de volver a intentar.' })
+  }
+  return res.status(503).json({ error: 'No pudimos conectar con el chat de soporte. Intenta de nuevo en unos minutos.' })
+}
+
+router.get('/config', async (_req, res) => {
+  try {
+    const config = await fetchCentralSupportConfig()
+    res.json({
+      enabled: config.enabled === true,
+      whatsappNumber: PHONE_NUMBER.test(config.whatsappNumber || '') ? config.whatsappNumber : null
+    })
+  } catch (error) {
+    if (error?.status === 404) return res.json({ enabled: false, whatsappNumber: null })
+    return centralFailure(res, error)
+  }
+})
+
+router.get('/thread', async (req, res) => {
+  try {
+    const thread = await fetchCentralSupportThread(actorFromSession(req.user))
+    if (!Array.isArray(thread.messages)) return centralFailure(res)
+    res.json({ messages: thread.messages.map(supportMessage).filter(Boolean) })
+  } catch (error) {
+    return centralFailure(res, error)
+  }
+})
+
+const limitSupportMessages = rateLimit({
+  windowMs: 60_000,
+  limit: 15,
+  keyGenerator: req => String(req.user.userId),
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Espera un momento antes de volver a enviar.' }
+})
+
+router.post('/messages', limitSupportMessages, async (req, res) => {
+  const { messageId, text } = req.body || {}
+  const content = typeof text === 'string' ? text.trim() : ''
+  if (typeof messageId !== 'string' || !MESSAGE_ID.test(messageId) || !content || content.length > MAX_MESSAGE_LENGTH) {
+    return res.status(400).json({ error: 'Escribe un mensaje de hasta 4,000 caracteres.' })
+  }
+
+  try {
+    const result = await postCentralSupportMessage(actorFromSession(req.user), { messageId, text: content })
+    const message = supportMessage(result.message)
+    if (!message) return centralFailure(res)
+    res.json({ message })
+  } catch (error) {
+    return centralFailure(res, error)
+  }
+})
+
+export default router

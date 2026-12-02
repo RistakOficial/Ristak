@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import test from 'node:test'
+import express from 'express'
+import { db } from '../src/config/database.js'
+import customerSupportRoutes from '../src/routes/customerSupport.routes.js'
+import { runVersionedMigrations } from '../src/startup/runMigrations.js'
+import { generatePersistentSupportToken, generateToken } from '../src/utils/auth.js'
+
+async function listen(app, t) {
+  const server = app.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => {
+    server.close()
+    server.closeAllConnections()
+  })
+  return `http://127.0.0.1:${server.address().port}`
+}
+
+test('el puente de soporte usa la sesión real y conserva la llave de un reintento', async t => {
+  await runVersionedMigrations()
+  const settings = {
+    CLIENT_ID: randomUUID(),
+    LICENSE_KEY: randomUUID(),
+    INSTALLATION_ID: randomUUID(),
+    APP_URL: 'https://crm.example.com'
+  }
+  const read = []
+  const sent = []
+  const installer = express()
+  installer.use(express.json())
+  installer.post('/api/license/verify', (_req, res) => {
+    res.json({ allowed: true, plan: 'pro', features: {}, expires_at: '2099-01-01T00:00:00Z' })
+  })
+  installer.post('/api/license/support/config', (req, res) => {
+    read.push(req.body)
+    res.json({ enabled: true, whatsappNumber: '+12025550172' })
+  })
+  installer.post('/api/license/support/thread', (req, res) => {
+    read.push(req.body)
+    res.json({ messages: [{ id: 'support-reply', direction: 'support', text: 'Te ayudamos', createdAt: '2030-01-01T12:00:00.000Z' }] })
+  })
+  installer.post('/api/license/support/messages', (req, res) => {
+    sent.push(req.body)
+    res.json({
+      message: {
+        id: req.body.messageId,
+        direction: 'customer',
+        text: req.body.text,
+        createdAt: '2030-01-01T12:00:00.000Z',
+        internalDetails: 'no se muestran al cliente'
+      }
+    })
+  })
+  settings.LICENSE_SERVER_URL = await listen(installer, t)
+  for (const [key, value] of Object.entries(settings)) {
+    const previous = process.env[key]
+    process.env[key] = value
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+
+  const user = await db.get(
+    "INSERT INTO users (username, email, password_hash, role) VALUES ('cliente', 'cliente@example.com', '', 'employee') RETURNING id"
+  )
+  const app = express()
+  app.use(express.json())
+  app.use('/api/support', customerSupportRoutes)
+  const url = `${await listen(app, t)}/api/support`
+  const messageId = randomUUID()
+  const send = (token, body) => fetch(`${url}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify(body)
+  })
+
+  assert.equal((await send(null, { messageId, text: 'Sin sesión' })).status, 401)
+  assert.equal((await send(generatePersistentSupportToken({ userId: user.id }), { messageId, text: 'Admin' })).status, 403)
+  const token = generateToken({ userId: user.id })
+  const get = path => fetch(`${url}/${path}`, { headers: { Authorization: `Bearer ${token}` } })
+  assert.deepEqual(await (await get('config')).json(), { enabled: true, whatsappNumber: '+12025550172' })
+  assert.deepEqual(await (await get('thread?actorId=tercero')).json(), {
+    messages: [{ id: 'support-reply', direction: 'support', text: 'Te ayudamos', createdAt: '2030-01-01T12:00:00.000Z' }]
+  })
+  assert.equal((await send(token, { messageId, text: '   ' })).status, 400)
+
+  const draft = { messageId, text: ' Necesito ayuda ', actorId: 'otro usuario', license_key: 'otra instalación' }
+  const first = await send(token, draft)
+  assert.equal(first.status, 200)
+  assert.equal(first.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await first.json(), {
+    message: { id: messageId, direction: 'customer', text: 'Necesito ayuda', createdAt: '2030-01-01T12:00:00.000Z' }
+  })
+  assert.equal((await send(token, draft)).status, 200)
+  const install = {
+    client_id: settings.CLIENT_ID,
+    license_key: settings.LICENSE_KEY,
+    installation_id: settings.INSTALLATION_ID,
+    app_url: settings.APP_URL
+  }
+  const actor = {
+    actorId: String(user.id),
+    actorName: 'cliente',
+    actorEmail: 'cliente@example.com'
+  }
+  assert.deepEqual(read, [install, { ...install, ...actor }])
+  const forwarded = {
+    ...install,
+    ...actor,
+    messageId,
+    text: 'Necesito ayuda'
+  }
+  assert.deepEqual(sent, [forwarded, forwarded])
+})

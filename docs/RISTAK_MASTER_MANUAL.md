@@ -2325,6 +2325,22 @@ independiente de la campanita, los ajustes de notificaciones y los permisos
 push del dispositivo. Las instalaciones sin Installer no reciben estos
 avisos. No requiere un secreto nuevo.
 
+### Chat con soporte de Ristak
+
+En las instalaciones administradas, el botón **Soporte** de Ristak web abre el
+hilo del usuario con el equipo de Ristak. Los mensajes se guardan en Installer
+y las respuestas aparecen en el mismo hilo mientras el chat está abierto. Si
+Installer tiene configurado un número, **Abrir WhatsApp** lleva al usuario a
+WhatsApp para iniciar una conversación por ese canal. La pantalla de licencia
+bloqueada conserva un enlace a la página pública de soporte.
+
+El navegador sólo habla con su instancia mediante `/api/support`. El servidor
+valida la sesión, obtiene la identidad del usuario y envía las solicitudes a
+`/api/license/support` con las credenciales existentes de la instalación. Los
+hilos se identifican por instalación y usuario. Un reintento conserva el
+identificador del mensaje para que Installer pueda reconocer duplicados. La
+credencial de WhatsApp se configura en Installer.
+
 ## Datos y persistencia
 
 `backend/src/config/database.js` soporta SQLite local y PostgreSQL cuando existe
