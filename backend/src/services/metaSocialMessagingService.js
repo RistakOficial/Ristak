@@ -8,6 +8,9 @@ import { safeMetaGraphTransportError } from '../utils/metaGraphSecurity.js'
 import { logger } from '../utils/logger.js'
 import { formatContactName } from '../utils/contactNameFormatter.js'
 import { getMetaSocialConfig } from './metaAdsService.js'
+import { getActiveMetaOAuthIntegration } from './metaOAuthIntegrationConfigService.js'
+import { isLicenseEnforced } from './licenseService.js'
+import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
 import { sendChatMessageNotification } from './pushNotificationsService.js'
 import { publishChatMessageEvent } from './chatLiveEventsService.js'
 import { claimInboundChatMessage } from './chatReadStateService.js'
@@ -1446,6 +1449,15 @@ async function resolveMetaAppSecretProof(token, explicitProof = '') {
   return ''
 }
 
+async function reportCurrentFacebookAuthorizationFailure(token) {
+  if (!isLicenseEnforced()) return
+  const failedAt = new Date()
+  const social = await getActiveMetaOAuthIntegration('social', { migratePlaintext: false })
+  if (Number(social?.validated) !== 1 || social.relay_status !== 'registered' || !social.page_id) return
+  if (token !== social.access_token && token !== social.page_access_token) return
+  await recordIntegrationHealthTransition('facebook', 'social', 'disconnected', failedAt)
+}
+
 async function metaSocialGraphRequest(path, {
   method = 'GET',
   token,
@@ -1490,6 +1502,11 @@ async function metaSocialGraphRequest(path, {
   const data = await response.json().catch(() => ({}))
 
   if (!response.ok) {
+    if (baseUrl === API_URLS.META_GRAPH && normalizeMetaGraphCode(data?.error?.code) === 190) {
+      await reportCurrentFacebookAuthorizationFailure(cleanToken).catch(() => {
+        logger.warn('[Facebook] No se pudo registrar el aviso de autorización de soporte.')
+      })
+    }
     throw createMetaSocialGraphError(data, response.status, { path, method })
   }
 

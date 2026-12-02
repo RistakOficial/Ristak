@@ -2342,6 +2342,20 @@ hilos se identifican por instalación y usuario. Un reintento conserva el
 identificador del mensaje para que Installer pueda reconocer duplicados. La
 credencial de WhatsApp se configura en Installer.
 
+En instalaciones administradas, Ristak también avisa a Installer cuando
+WhatsApp desvincula una sesión QR que ya había conectado, Meta confirma que se
+perdió la autorización del WhatsApp API, Facebook rechaza el token social
+vigente o OpenAI invalida la clave que ya había autenticado el catálogo.
+Las reconexiones verificadas cierran el incidente. Los fallos temporales de red
+y los intentos con credenciales nuevas no activan estos avisos.
+
+La fila durable por conexión conserva el último cambio. Una entrega fallida
+reintenta la misma referencia y fecha. Si se verifica una recuperación antes
+del envío, el nuevo estado sustituye el aviso de caída pendiente. El reporte a
+`POST /api/license/support/integration-health` usa la licencia instalada e
+incluye una referencia aleatoria, el proveedor, el estado y el momento UTC.
+Los teléfonos, credenciales y mensajes del CRM quedan fuera del reporte.
+
 ## Datos y persistencia
 
 `backend/src/config/database.js` soporta SQLite local y PostgreSQL cuando existe

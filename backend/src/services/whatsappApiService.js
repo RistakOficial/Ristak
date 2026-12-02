@@ -1,3 +1,4 @@
+import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
 import crypto from 'crypto'
 import { assertContactNotBlocked, findContactBlock } from './contactBlockService.js'
 import { spawn } from 'child_process'
@@ -2715,7 +2716,7 @@ async function uploadPreparedMediaToMetaDirect({ media, type } = {}) {
     error.statusCode = Number(response?.status) || 502
     error.graphCode = graphError.code
     error.graphSubcode = graphError.error_subcode
-    if (await markMetaDirectAuthorizationRequired({ error, phoneNumberId: config.phoneNumberId })) {
+    if (await markMetaDirectAuthorizationRequired({ error, phoneNumberId: config.phoneNumberId, authorizationToken: config.systemUserToken })) {
       error.message = getMetaDirectReconnectMessage(error)
     }
     throw error
@@ -12506,68 +12507,71 @@ export async function completeMetaDirectConnection({ payload = {}, rawBody = '',
   })
   await subscribeMetaDirectWaba({ wabaId, token: systemUserToken })
   const connectedAt = nowIso()
-  await setAppConfigBatch([
-    [CONFIG_KEYS.enabled, '1'],
-    [CONFIG_KEYS.provider, META_DIRECT_PROVIDER_NAME],
-    [CONFIG_KEYS.metaStatus, 'connected'],
-    [CONFIG_KEYS.metaAppId, appId],
-    [CONFIG_KEYS.metaBusinessId, businessId],
-    [CONFIG_KEYS.metaWabaId, wabaId],
-    [CONFIG_KEYS.metaPhoneNumberId, phoneNumberId],
-    [CONFIG_KEYS.metaDisplayPhoneNumber, displayPhoneNumber],
-    [
-      CONFIG_KEYS.metaCoexistenceEnabled,
-      payload.coexistenceEnabled === true ? '1' : payload.coexistenceEnabled === false ? '0' : ''
-    ],
-    [CONFIG_KEYS.metaWebhookMode, 'installer_relay'],
-    [CONFIG_KEYS.metaInstallerWebhookUrl, cleanString(payload.installerWebhookUrl || payload.installer_webhook_url)],
-    [CONFIG_KEYS.metaInstallerOAuthCallbackUrl, cleanString(payload.installerOAuthCallbackUrl || payload.installer_oauth_callback_url)],
-    [CONFIG_KEYS.metaDatasetId, cleanString(payload.datasetId || payload.dataset_id)],
-    [CONFIG_KEYS.metaAdAccountId, cleanString(payload.adAccountId || payload.ad_account_id)],
-    [CONFIG_KEYS.metaConnectedAt, connectedAt],
-    [CONFIG_KEYS.metaDisconnectedAt, ''],
-    [CONFIG_KEYS.metaLastSubscriptionRefreshAt, connectedAt],
-    [CONFIG_KEYS.metaLastVerifiedAt, connectedAt],
-    [CONFIG_KEYS.metaLastError, ''],
-    [CONFIG_KEYS.metaSystemUserToken, encrypt(systemUserToken)]
-  ])
+  await db.transaction(async () => {
+    await setAppConfigBatch([
+      [CONFIG_KEYS.enabled, '1'],
+      [CONFIG_KEYS.provider, META_DIRECT_PROVIDER_NAME],
+      [CONFIG_KEYS.metaStatus, 'connected'],
+      [CONFIG_KEYS.metaAppId, appId],
+      [CONFIG_KEYS.metaBusinessId, businessId],
+      [CONFIG_KEYS.metaWabaId, wabaId],
+      [CONFIG_KEYS.metaPhoneNumberId, phoneNumberId],
+      [CONFIG_KEYS.metaDisplayPhoneNumber, displayPhoneNumber],
+      [
+        CONFIG_KEYS.metaCoexistenceEnabled,
+        payload.coexistenceEnabled === true ? '1' : payload.coexistenceEnabled === false ? '0' : ''
+      ],
+      [CONFIG_KEYS.metaWebhookMode, 'installer_relay'],
+      [CONFIG_KEYS.metaInstallerWebhookUrl, cleanString(payload.installerWebhookUrl || payload.installer_webhook_url)],
+      [CONFIG_KEYS.metaInstallerOAuthCallbackUrl, cleanString(payload.installerOAuthCallbackUrl || payload.installer_oauth_callback_url)],
+      [CONFIG_KEYS.metaDatasetId, cleanString(payload.datasetId || payload.dataset_id)],
+      [CONFIG_KEYS.metaAdAccountId, cleanString(payload.adAccountId || payload.ad_account_id)],
+      [CONFIG_KEYS.metaConnectedAt, connectedAt],
+      [CONFIG_KEYS.metaDisconnectedAt, ''],
+      [CONFIG_KEYS.metaLastSubscriptionRefreshAt, connectedAt],
+      [CONFIG_KEYS.metaLastVerifiedAt, connectedAt],
+      [CONFIG_KEYS.metaLastError, ''],
+      [CONFIG_KEYS.metaSystemUserToken, encrypt(systemUserToken)]
+    ])
 
-  await db.run(`
-    INSERT INTO whatsapp_api_phone_numbers (
-      id, provider, waba_id, phone_number, display_phone_number, verified_name,
-      quality_rating, messaging_limit, status, api_send_enabled, raw_payload_json, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONNECTED', 1, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(id) DO UPDATE SET
-      provider = excluded.provider,
-      waba_id = excluded.waba_id,
-      phone_number = COALESCE(NULLIF(excluded.phone_number, ''), whatsapp_api_phone_numbers.phone_number),
-      display_phone_number = COALESCE(NULLIF(excluded.display_phone_number, ''), whatsapp_api_phone_numbers.display_phone_number),
-      verified_name = COALESCE(NULLIF(excluded.verified_name, ''), whatsapp_api_phone_numbers.verified_name),
-      quality_rating = COALESCE(NULLIF(excluded.quality_rating, ''), whatsapp_api_phone_numbers.quality_rating),
-      messaging_limit = COALESCE(NULLIF(excluded.messaging_limit, ''), whatsapp_api_phone_numbers.messaging_limit),
-      status = 'CONNECTED',
-      api_send_enabled = 1,
-      raw_payload_json = excluded.raw_payload_json,
-      updated_at = CURRENT_TIMESTAMP
-  `, [
-    phoneNumberId,
-    META_DIRECT_PROVIDER_NAME,
-    wabaId,
-    displayPhoneNumber || null,
-    cleanString(authorizedPhone.display_phone_number || payload.displayPhoneNumber || payload.display_phone_number) || displayPhoneNumber || null,
-    cleanString(authorizedPhone.verified_name || payload.verifiedName || payload.verified_name) || 'Meta directo',
-    normalizedAuthorizedPhone.qualityRating || null,
-    normalizedAuthorizedPhone.messagingLimit || null,
-    safeJson({
-      ...authorizedPhone,
-      appId,
-      businessId,
-      wabaId,
+    await db.run(`
+      INSERT INTO whatsapp_api_phone_numbers (
+        id, provider, waba_id, phone_number, display_phone_number, verified_name,
+        quality_rating, messaging_limit, status, api_send_enabled, raw_payload_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONNECTED', 1, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(id) DO UPDATE SET
+        provider = excluded.provider,
+        waba_id = excluded.waba_id,
+        phone_number = COALESCE(NULLIF(excluded.phone_number, ''), whatsapp_api_phone_numbers.phone_number),
+        display_phone_number = COALESCE(NULLIF(excluded.display_phone_number, ''), whatsapp_api_phone_numbers.display_phone_number),
+        verified_name = COALESCE(NULLIF(excluded.verified_name, ''), whatsapp_api_phone_numbers.verified_name),
+        quality_rating = COALESCE(NULLIF(excluded.quality_rating, ''), whatsapp_api_phone_numbers.quality_rating),
+        messaging_limit = COALESCE(NULLIF(excluded.messaging_limit, ''), whatsapp_api_phone_numbers.messaging_limit),
+        status = 'CONNECTED',
+        api_send_enabled = 1,
+        raw_payload_json = excluded.raw_payload_json,
+        updated_at = CURRENT_TIMESTAMP
+    `, [
       phoneNumberId,
-      displayPhoneNumber,
-      source: META_DIRECT_PROVIDER_NAME
-    })
-  ])
+      META_DIRECT_PROVIDER_NAME,
+      wabaId,
+      displayPhoneNumber || null,
+      cleanString(authorizedPhone.display_phone_number || payload.displayPhoneNumber || payload.display_phone_number) || displayPhoneNumber || null,
+      cleanString(authorizedPhone.verified_name || payload.verifiedName || payload.verified_name) || 'Meta directo',
+      normalizedAuthorizedPhone.qualityRating || null,
+      normalizedAuthorizedPhone.messagingLimit || null,
+      safeJson({
+        ...authorizedPhone,
+        appId,
+        businessId,
+        wabaId,
+        phoneNumberId,
+        displayPhoneNumber,
+        source: META_DIRECT_PROVIDER_NAME
+      })
+    ])
+    await recordIntegrationHealthTransition('whatsapp-meta', 'primary', 'connected', connectedAt)
+  })
 
   await promoteConnectedWhatsAppApiPhoneNumber({
     phoneNumberId,
@@ -12686,22 +12690,40 @@ function isMetaDirectAuthorizationError(error, { authorizationPolicy = 'full' } 
 async function markMetaDirectAuthorizationRequired({
   error,
   phoneNumberId = '',
-  authorizationPolicy = 'full'
+  authorizationPolicy = 'full',
+  authorizationToken = ''
 } = {}) {
   if (!isMetaDirectAuthorizationError(error, { authorizationPolicy, phoneNumberId })) return false
-  const configuredPhoneNumberId = cleanString(phoneNumberId) || cleanString(await getAppConfig(CONFIG_KEYS.metaPhoneNumberId))
   const reconnectMessage = getMetaDirectReconnectMessage(error)
-  await Promise.all([
-    setAppConfig(CONFIG_KEYS.metaStatus, 'reconnect_required'),
-    setAppConfig(CONFIG_KEYS.metaLastError, reconnectMessage),
-    configuredPhoneNumberId
-      ? db.run(`
-          UPDATE whatsapp_api_phone_numbers
-          SET status = 'AUTHORIZATION_REQUIRED', api_send_enabled = 0, updated_at = CURRENT_TIMESTAMP
-          WHERE id = ? AND provider = ?
-        `, [configuredPhoneNumberId, META_DIRECT_PROVIDER_NAME])
-      : Promise.resolve()
-  ])
+  const changed = await db.transaction(async () => {
+    // Serialize with completion of OAuth, then compare the token that made
+    // the failed request so a late error cannot undo a newer connection.
+    const statusRow = await db.get(`
+      SELECT config_value FROM app_config WHERE config_key = ?
+      ${databaseDialect === 'postgres' ? 'FOR UPDATE' : ''}
+    `, [CONFIG_KEYS.metaStatus])
+    const status = statusRow?.config_value
+    if (status !== 'connected' && status !== 'reconnect_required') return false
+
+    const configuredPhoneNumberId = cleanString(await getAppConfig(CONFIG_KEYS.metaPhoneNumberId))
+    if (!configuredPhoneNumberId || (phoneNumberId && cleanString(phoneNumberId) !== configuredPhoneNumberId)) return false
+    if (authorizationToken && await getEncryptedConfig(CONFIG_KEYS.metaSystemUserToken) !== authorizationToken) return false
+
+    if (status === 'connected') {
+      await setAppConfig(CONFIG_KEYS.metaStatus, 'reconnect_required')
+      await setAppConfig(CONFIG_KEYS.metaLastError, reconnectMessage)
+      await db.run(`
+        UPDATE whatsapp_api_phone_numbers
+        SET status = 'AUTHORIZATION_REQUIRED', api_send_enabled = 0, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND provider = ?
+      `, [configuredPhoneNumberId, META_DIRECT_PROVIDER_NAME])
+    }
+    if (authorizationToken) {
+      await recordIntegrationHealthTransition('whatsapp-meta', 'primary', 'disconnected', nowIso())
+    }
+    return true
+  })
+  if (!changed) return false
   // La caída de Meta no debe secuestrar números YCloud que siguen sanos. Esta
   // bandera ya no decide el ruteo de mensajes, pero la reconciliamos para que
   // rutas legacy y la pantalla de estado tampoco anuncien al proveedor caído.
@@ -12798,7 +12820,7 @@ async function metaDirectGraphRequest(path, {
       error.message = getMetaDirectReconnectMessage(error)
     }
     if (operational) {
-      await markMetaDirectAuthorizationRequired({ error, phoneNumberId, authorizationPolicy })
+      await markMetaDirectAuthorizationRequired({ error, phoneNumberId, authorizationPolicy, authorizationToken: cleanToken })
     }
     throw error
   }
@@ -12911,7 +12933,7 @@ async function validateMetaDirectOperationalAccess({ wabaId, phoneNumberId, toke
   if (!phone) {
     const error = new Error(META_DIRECT_RECONNECT_MESSAGE)
     error.code = 'META_PHONE_NOT_AUTHORIZED'
-    if (operational) await markMetaDirectAuthorizationRequired({ error, phoneNumberId: cleanPhoneNumberId })
+    if (operational) await markMetaDirectAuthorizationRequired({ error, phoneNumberId: cleanPhoneNumberId, authorizationToken: token })
     throw error
   }
   return phone

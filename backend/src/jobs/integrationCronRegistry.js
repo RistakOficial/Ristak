@@ -15,6 +15,8 @@ import {
   isWhatsAppApiHistoryBackfillPending,
   isWhatsAppQrConnected
 } from '../services/integrationConnectionStateService.js'
+import { isLicenseEnforced } from '../services/licenseService.js'
+import { startIntegrationHealthReportsCron, stopIntegrationHealthReportsCron } from './integrationHealthReports.cron.js'
 import { startGigstackInvoiceJobsCron, stopGigstackInvoiceJobsCron } from './gigstackInvoiceJobs.cron.js'
 import { startConektaPaymentPlansCron, stopConektaPaymentPlansCron } from './conektaPaymentPlans.cron.js'
 import { startEmailInboundSyncCron, stopEmailInboundSyncCron } from './emailInboundSync.cron.js'
@@ -49,6 +51,15 @@ let registered = false
 export function registerIntegrationCrons() {
   if (registered) return
   registered = true
+
+  registerIntegrationCron({
+    name: 'integration-health-reports',
+    label: 'Avisos de conexión al Installer',
+    provider: 'installer-license',
+    isEnabled: isLicenseEnforced,
+    start: startIntegrationHealthReportsCron,
+    stop: stopIntegrationHealthReportsCron
+  })
 
   registerIntegrationCron({
     name: 'openai-model-catalog',

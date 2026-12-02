@@ -1,3 +1,4 @@
+import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
 import { OpenAIProvider } from '@openai/agents'
 import { createHash } from 'node:crypto'
 import { db, getAppConfig, setAppConfig } from '../config/database.js'
@@ -268,6 +269,7 @@ export async function connectConversationalAIProvider(providerId, apiKey) {
       await saveAIRuntimeOpenAICredentials({ apiKey: cleanKey, model: provider.defaultModel })
       const config = await getAIRuntimeConfig()
       await recordProviderVerification(provider.id, config.openai_api_key_encrypted)
+      await recordIntegrationHealthTransition('openai', 'runtime', 'connected', new Date())
     })
 
     const { syncRegisteredIntegrationCronsForProvider } = await import('../jobs/integrationCronRegistry.js')

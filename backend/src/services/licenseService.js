@@ -607,6 +607,12 @@ export async function postCentralSupportMessage(actor, message) {
   }, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
 }
 
+export async function reportCentralIntegrationHealth({ provider, connectionId, state, occurredAt, reason }) {
+  return callLicenseServer('/api/license/support/integration-health', {
+    provider, connectionId, state, occurredAt, reason
+  }, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
+}
+
 /** Envía accesos con el correo transaccional central, independiente del módulo Correo. */
 export async function requestPortalUserInvitation({ invitationId, email, token } = {}) {
   try {

@@ -8,6 +8,7 @@ import { acquireDistributedLock, releaseDistributedLock, renewDistributedLock } 
 import { waitForWhatsAppQrDripSlot } from './whatsappQrDripService.js'
 import { downloadSafeOutboundMediaUrl } from './outboundMediaReferenceService.js'
 import { parseStoredUtcDateTime } from '../utils/dateUtils.js'
+import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
 import { getUnavailableWhatsAppInboundsForQrRecovery, isUnavailableWhatsAppInbound } from './whatsappInboundRecoveryService.js'
 
 const QR_CONSENT_TEXT = 'Acepto que esta conexión usa WhatsApp Web por QR y no la API oficial de Meta. Entiendo que puede desconectarse, fallar o poner en riesgo el número. Ristak podrá usarla para mensajes configurados cuando QR sea el canal principal, o como respaldo si hay WhatsApp API conectada y yo activo ese respaldo.'
@@ -2899,14 +2900,18 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
 
       if (live) live.connected = true
       currentReconnectAttempt = 0
-      await upsertSession(activePhone, {
-        expectedPhone,
-        status: 'connected',
-        connectedPhone,
-        qrCode: null,
-        qrCodeDataUrl: null,
-        lastError: null,
-        lastConnectedAt: nowIso()
+      const connectedAt = nowIso()
+      await db.transaction(async () => {
+        await upsertSession(activePhone, {
+          expectedPhone,
+          status: 'connected',
+          connectedPhone,
+          qrCode: null,
+          qrCodeDataUrl: null,
+          lastError: null,
+          lastConnectedAt: connectedAt
+        })
+        await recordIntegrationHealthTransition('whatsapp-qr', activePhone.id, 'connected', connectedAt)
       })
       await reconcileWhatsAppDefaultSender({ phoneNumberId: activePhone.id }).catch(error => {
         logger.warn(`[WhatsApp QR] No se pudo actualizar el número principal: ${error.message}`)
@@ -2980,13 +2985,19 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
         // puede destruir credenciales guardadas.
         const message = 'WhatsApp informó que el dispositivo fue desvinculado. Ristak conservó las credenciales y no las borrará automáticamente; genera otro QR para volver a vincularlo.'
         logger.warn(`[WhatsApp QR] WhatsApp desvinculó ${phone.id}; auth conservado hasta acción explícita`)
-        await upsertSession(phone, {
-          status: QR_REPAIR_REQUIRED_STATUS,
-          connectedPhone: null,
-          qrCode: null,
-          qrCodeDataUrl: null,
-          lastError: message,
-          lastDisconnectedAt: nowIso()
+        const disconnectedAt = nowIso()
+        await db.transaction(async () => {
+          const session = await upsertSession(phone, {
+            status: QR_REPAIR_REQUIRED_STATUS,
+            connectedPhone: null,
+            qrCode: null,
+            qrCodeDataUrl: null,
+            lastError: message,
+            lastDisconnectedAt: disconnectedAt
+          })
+          if (session?.last_connected_at) {
+            await recordIntegrationHealthTransition('whatsapp-qr', phone.id, 'disconnected', disconnectedAt)
+          }
         })
         closeLiveSession(phone.id)
         rejectCurrentOpen(new Error(message))

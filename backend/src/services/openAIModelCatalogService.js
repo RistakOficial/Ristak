@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { getAppConfig, setAppConfig } from '../config/database.js'
 import { acquireDistributedLock, releaseDistributedLock, renewDistributedLock } from '../utils/distributedLock.js'
 import { getOpenAIApiKey } from './aiRuntimeService.js'
+import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
+import { logger } from '../utils/logger.js'
 
 export const OPENAI_MODEL_CATALOG_CONFIG_KEY = 'openai_model_catalog_v1'
 export const OPENAI_MODEL_CATALOG_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -39,7 +41,7 @@ function publicCatalog(cache) {
 
 export function createOpenAIModelCatalogService({
   readApiKey, readStored, writeStored, acquireLock, releaseLock, renewLock,
-  fetchModels, now = Date.now
+  fetchModels, onConnectionHealth = async () => {}, now = Date.now
 }) {
   let inFlight = null
   const fingerprint = (key) => createHash('sha256').update(key).digest('hex')
@@ -64,12 +66,15 @@ export function createOpenAIModelCatalogService({
       cache = readCache(await readStored(), credentialFingerprint)
       if (isFresh(cache)) return publicCatalog(cache)
       const checkedAt = now()
+      let connectionState = null
       try {
         const payload = await fetchModels(apiKey)
+        if (Array.isArray(payload?.data)) connectionState = 'connected'
         const models = selectConversationalOpenAIModels(payload?.data)
         if (!models.length) throw new Error('empty_catalog')
         cache = { credentialFingerprint, models, checkedAt, refreshedAt: now(), status: 'ready' }
-      } catch {
+      } catch (error) {
+        if (error?.code === 'invalid_api_key' && cache.refreshedAt !== null) connectionState = 'disconnected'
         // Keep the last successful list, and avoid hitting a failing API on
         // every page load. The next daily attempt can recover automatically.
         cache = { ...cache, checkedAt, status: 'unavailable' }
@@ -78,7 +83,10 @@ export function createOpenAIModelCatalogService({
       if (!currentKey || fingerprint(currentKey) !== credentialFingerprint) {
         return publicCatalog({ models: [], status: 'pending', checkedAt: null, refreshedAt: null })
       }
-      if (leaseValid) await writeStored(JSON.stringify(cache))
+      if (leaseValid) {
+        if (connectionState) await onConnectionHealth(connectionState, new Date(checkedAt))
+        await writeStored(JSON.stringify(cache))
+      }
       return publicCatalog(cache)
     } finally {
       clearInterval(heartbeat)
@@ -101,12 +109,24 @@ const catalogService = createOpenAIModelCatalogService({
   acquireLock: () => acquireDistributedLock('openai-model-catalog', 120_000, { failOpen: false }),
   releaseLock: releaseDistributedLock,
   renewLock: renewDistributedLock,
+  onConnectionHealth: (state, occurredAt) => (
+    recordIntegrationHealthTransition('openai', 'runtime', state, occurredAt).catch(() => {
+      logger.warn('[OpenAI] No se pudo registrar el aviso de conexión de soporte.')
+    })
+  ),
   fetchModels: async (apiKey) => {
     const response = await fetch('https://api.openai.com/v1/models', {
       headers: { Authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(15_000)
     })
-    if (!response.ok) throw new Error('model_catalog_request_failed')
+    if (!response.ok) {
+      const error = new Error('model_catalog_request_failed')
+      if (response.status === 401) {
+        const payload = await response.json().catch(() => null)
+        if (payload?.error?.code === 'invalid_api_key') error.code = 'invalid_api_key'
+      }
+      throw error
+    }
     return response.json()
   }
 })

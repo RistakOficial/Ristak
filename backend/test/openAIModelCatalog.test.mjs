@@ -87,3 +87,40 @@ test('respeta el lock de otra instancia y descarta resultados si cambia la conex
   assert.deepEqual((await createOpenAIModelCatalogService(dependencies).getCatalog()).models, [])
   assert.equal(state.stored, null)
 })
+
+test('reporta una clave previamente válida sólo cuando OpenAI confirma que quedó inválida', async () => {
+  const { state, dependencies } = fixture()
+  const observations = []
+  let providerCode = ''
+  dependencies.onConnectionHealth = (status, occurredAt) => observations.push({ status, instant: occurredAt.getTime() })
+  dependencies.fetchModels = async () => {
+    if (providerCode) throw Object.assign(new Error('provider error'), { code: providerCode })
+    return { data: [{ id: 'gpt-6-astra' }] }
+  }
+  const service = createOpenAIModelCatalogService(dependencies)
+
+  providerCode = 'invalid_api_key'
+  await service.getCatalog()
+  assert.deepEqual(observations, [])
+
+  state.time += OPENAI_MODEL_CATALOG_INTERVAL_MS
+  providerCode = ''
+  await service.getCatalog()
+  assert.deepEqual(observations, [{ status: 'connected', instant: state.time }])
+
+  state.time += OPENAI_MODEL_CATALOG_INTERVAL_MS
+  providerCode = 'rate_limit_exceeded'
+  await service.getCatalog()
+  assert.equal(observations.length, 1)
+
+  state.time += OPENAI_MODEL_CATALOG_INTERVAL_MS
+  providerCode = 'invalid_api_key'
+  await service.getCatalog()
+  assert.deepEqual(observations.at(-1), { status: 'disconnected', instant: state.time })
+
+  state.time += OPENAI_MODEL_CATALOG_INTERVAL_MS
+  state.key = 'changed-test-connection'
+  providerCode = ''
+  await service.getCatalog()
+  assert.deepEqual(observations.at(-1), { status: 'connected', instant: state.time })
+})

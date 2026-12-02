@@ -1,3 +1,4 @@
+import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
 import crypto from 'crypto'
 import { db } from '../config/database.js'
 import { decrypt, encrypt } from '../utils/encryption.js'
@@ -858,6 +859,9 @@ async function activateCandidate(payload, { relayRegistered = false } = {}) {
        WHERE integration_kind = ? AND status = 'replaced'`,
       [payload.integrationKind]
     )
+    if (payload.integrationKind === 'social' && relayRegistered) {
+      await recordIntegrationHealthTransition('facebook', 'social', 'connected', connectedAt)
+    }
   })
 }
 
