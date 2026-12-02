@@ -2329,8 +2329,9 @@ avisos. No requiere un secreto nuevo.
 
 En las instalaciones administradas, el botón **Soporte** de Ristak web abre el
 hilo del usuario con el equipo de Ristak. Los mensajes se guardan en Installer
-y las respuestas aparecen en el mismo hilo mientras el chat está abierto. Si
-Installer tiene configurado un número, **Abrir WhatsApp** lleva al usuario a
+y las respuestas aparecen en el mismo hilo mientras el chat está abierto.
+**Cargar mensajes anteriores** abre otra página del historial. Si Installer
+tiene configurado un número, **Abrir WhatsApp** lleva al usuario a
 WhatsApp para iniciar una conversación por ese canal. La pantalla de licencia
 bloqueada conserva un enlace a la página pública de soporte.
 

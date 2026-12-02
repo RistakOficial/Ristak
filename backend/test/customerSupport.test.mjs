@@ -28,6 +28,9 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
   }
   const read = []
   const sent = []
+  const cursor = Buffer.from(JSON.stringify(['2030-01-01T12:00:00.000Z', randomUUID()])).toString('base64url')
+  const reply = { id: 'support-reply', direction: 'support', text: 'Te ayudamos', createdAt: '2030-01-01T12:00:00.000Z' }
+  const earlier = { id: 'support-first', direction: 'customer', text: 'Necesito ayuda', createdAt: '2030-01-01T11:00:00.000Z' }
   const installer = express()
   installer.use(express.json())
   installer.post('/api/license/verify', (_req, res) => {
@@ -39,7 +42,8 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
   })
   installer.post('/api/license/support/thread', (req, res) => {
     read.push(req.body)
-    res.json({ messages: [{ id: 'support-reply', direction: 'support', text: 'Te ayudamos', createdAt: '2030-01-01T12:00:00.000Z' }] })
+    if (req.body.before && req.body.before !== cursor) return res.status(400).json({ message: 'Cursor inválido' })
+    res.json(req.body.before ? { messages: [earlier], nextCursor: null } : { messages: [reply], nextCursor: cursor })
   })
   installer.post('/api/license/support/messages', (req, res) => {
     sent.push(req.body)
@@ -86,8 +90,14 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
   const get = path => fetch(`${url}/${path}`, { headers: { Authorization: `Bearer ${token}` } })
   assert.deepEqual(await (await get('config')).json(), { enabled: true, whatsappNumber: '+12025550172' })
   assert.deepEqual(await (await get('thread?actorId=tercero')).json(), {
-    messages: [{ id: 'support-reply', direction: 'support', text: 'Te ayudamos', createdAt: '2030-01-01T12:00:00.000Z' }]
+    messages: [reply], nextCursor: cursor
   })
+  assert.deepEqual(await (await get(`thread?before=${encodeURIComponent(cursor)}`)).json(), {
+    messages: [earlier], nextCursor: null
+  })
+  assert.equal((await get('thread?before=eA')).status, 400)
+  assert.equal((await get('thread?before=foo&before=bar')).status, 400)
+  assert.equal((await get(`thread?before=${'Z'.repeat(161)}`)).status, 400)
   assert.equal((await send(token, { messageId, text: '   ' })).status, 400)
 
   const draft = { messageId, text: ' Necesito ayuda ', actorId: 'otro usuario', license_key: 'otra instalación' }
@@ -109,7 +119,12 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
     actorName: 'cliente',
     actorEmail: 'cliente@example.com'
   }
-  assert.deepEqual(read, [install, { ...install, ...actor }])
+  assert.deepEqual(read, [
+    install,
+    { ...install, ...actor },
+    { ...install, ...actor, before: cursor },
+    { ...install, ...actor, before: 'eA' }
+  ])
   const forwarded = {
     ...install,
     ...actor,

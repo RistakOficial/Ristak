@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { MessageCircle, Send } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 import { Button, Loading, Modal } from '@/components/common'
@@ -33,11 +33,12 @@ type SupportMessage = {
   text: string
   createdAt: string
 }
+type SupportThreadPage = { messages: SupportMessage[]; nextCursor: string | null }
 
 function mergeMessages(previous: SupportMessage[], incoming: SupportMessage[]) {
   const byId = new Map(previous.map(message => [message.id, message]))
   for (const message of incoming) byId.set(message.id, message)
-  return [...byId.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+  return [...byId.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.id.localeCompare(b.id))
 }
 
 export function CustomerSupportWidget({ suspended }: { suspended: boolean }) {
@@ -58,7 +59,9 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
   const [configError, setConfigError] = useState(false)
   const [configAttempt, setConfigAttempt] = useState(0)
   const [messages, setMessages] = useState<SupportMessage[]>([])
-  const [loaded, setLoaded] = useState(false)
+  // undefined indica que falta la primera página, null que ya está todo el historial.
+  const [nextCursor, setNextCursor] = useState<string | null>()
+  const [olderState, setOlderState] = useState<'idle' | 'loading' | 'failed'>('idle')
   const [threadError, setThreadError] = useState(false)
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
@@ -67,6 +70,8 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
   const sendRunning = useRef(false)
   const threadElement = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
+  const olderRequest = useRef<AbortController | null>(null)
+  const readingPosition = useRef<{ top: number; height: number } | null>(null)
   const visible = open && !suspended
 
   useEffect(() => {
@@ -88,17 +93,18 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
     if (!canChat) return
     const controller = new AbortController()
     let busy = false
+    setOlderState('idle')
 
     async function refresh() {
       if (busy || document.visibilityState === 'hidden') return
       busy = true
       try {
-        const { messages: nextMessages } = await apiClient.get<{ messages: SupportMessage[] }>('/support/thread', {
+        const page = await apiClient.get<SupportThreadPage>('/support/thread', {
           signal: controller.signal
         })
         if (controller.signal.aborted) return
-        setMessages(current => mergeMessages(current, nextMessages))
-        setLoaded(true)
+        setMessages(current => mergeMessages(current, page.messages))
+        setNextCursor(cursor => cursor === undefined ? page.nextCursor : cursor)
         setThreadError(false)
       } catch {
         if (!controller.signal.aborted) setThreadError(true)
@@ -112,16 +118,47 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
     document.addEventListener('visibilitychange', refresh)
     return () => {
       controller.abort()
+      olderRequest.current?.abort()
+      olderRequest.current = null
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [canChat])
 
-  const lastMessageId = messages[messages.length - 1]?.id
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = threadElement.current
-    if (element && followLatest.current) element.scrollTop = element.scrollHeight
-  }, [canChat, lastMessageId])
+    if (!element) return
+    const position = readingPosition.current
+    if (position) {
+      element.scrollTop = position.top + element.scrollHeight - position.height
+      readingPosition.current = null
+    } else if (followLatest.current) {
+      element.scrollTop = element.scrollHeight
+    }
+  }, [canChat, messages])
+
+  async function loadOlder() {
+    if (!canChat || !nextCursor || olderRequest.current) return
+    const controller = new AbortController()
+    olderRequest.current = controller
+    setOlderState('loading')
+    try {
+      const page = await apiClient.get<SupportThreadPage>('/support/thread', {
+        params: { before: nextCursor },
+        signal: controller.signal
+      })
+      if (controller.signal.aborted) return
+      const element = threadElement.current
+      if (element) readingPosition.current = { top: element.scrollTop, height: element.scrollHeight }
+      setMessages(current => mergeMessages(current, page.messages))
+      setNextCursor(page.nextCursor)
+      setOlderState('idle')
+    } catch {
+      if (!controller.signal.aborted) setOlderState('failed')
+    } finally {
+      if (olderRequest.current === controller) olderRequest.current = null
+    }
+  }
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -157,6 +194,10 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
         leftIcon={<MessageCircle size={19} aria-hidden="true" />}
         onClick={() => {
           followLatest.current = true
+          readingPosition.current = null
+          setMessages([])
+          setNextCursor(undefined)
+          setThreadError(false)
           setOpen(true)
         }}
       >
@@ -183,6 +224,14 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
           <p>Usa la página de soporte para ponerte en contacto con nosotros.</p>
         ) : (
           <>
+            {nextCursor && (
+              <div className={styles.history}>
+                <Button type="button" size="sm" variant="ghost" loading={olderState === 'loading'} onClick={loadOlder}>
+                  Cargar mensajes anteriores
+                </Button>
+                {olderState === 'failed' && <p className={styles.feedback} role="status">No pudimos cargar esos mensajes. Inténtalo de nuevo.</p>}
+              </div>
+            )}
             <div
               ref={threadElement}
               className={styles.thread}
@@ -206,8 +255,8 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
                   <p>{message.text}</p>
                 </div>
               ))}
-              {!loaded && !threadError && messages.length === 0 && <Loading compact message="Cargando conversación…" />}
-              {loaded && messages.length === 0 && <p className={styles.empty}>Cuéntanos en qué te podemos ayudar.</p>}
+              {nextCursor === undefined && !threadError && messages.length === 0 && <Loading compact message="Cargando conversación…" />}
+              {nextCursor === null && messages.length === 0 && <p className={styles.empty}>Cuéntanos en qué te podemos ayudar.</p>}
             </div>
             {threadError && <p className={styles.feedback} role="status">No pudimos actualizar la conversación. Volveremos a intentar.</p>}
             <form className={styles.composer} onSubmit={send}>

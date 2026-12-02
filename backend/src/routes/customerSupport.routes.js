@@ -10,6 +10,7 @@ import {
 const router = express.Router()
 const MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const PHONE_NUMBER = /^\+[1-9]\d{7,14}$/
+const THREAD_CURSOR = /^[A-Za-z0-9_-]{1,160}$/
 const MAX_MESSAGE_LENGTH = 4_000
 
 router.use((_req, res, next) => {
@@ -65,11 +66,21 @@ router.get('/config', async (_req, res) => {
 })
 
 router.get('/thread', async (req, res) => {
+  const { before } = req.query
+  if (before !== undefined && (typeof before !== 'string' || !THREAD_CURSOR.test(before))) {
+    return res.status(400).json({ error: 'No se pudo abrir esa página del historial.' })
+  }
   try {
-    const thread = await fetchCentralSupportThread(actorFromSession(req.user))
+    const thread = await fetchCentralSupportThread(actorFromSession(req.user), before)
     if (!Array.isArray(thread.messages)) return centralFailure(res)
-    res.json({ messages: thread.messages.map(supportMessage).filter(Boolean) })
+    res.json({
+      messages: thread.messages.map(supportMessage).filter(Boolean),
+      nextCursor: typeof thread.nextCursor === 'string' && THREAD_CURSOR.test(thread.nextCursor)
+        ? thread.nextCursor
+        : null
+    })
   } catch (error) {
+    if (error?.status === 400 && before) return res.status(400).json({ error: 'No se pudo abrir esa página del historial.' })
     return centralFailure(res, error)
   }
 })

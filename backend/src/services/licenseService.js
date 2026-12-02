@@ -592,8 +592,11 @@ export async function fetchCentralSupportConfig() {
   return callLicenseServer('/api/license/support/config', {}, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
 }
 
-export async function fetchCentralSupportThread(actor) {
-  return callLicenseServer('/api/license/support/thread', actor, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
+export async function fetchCentralSupportThread(actor, before) {
+  return callLicenseServer('/api/license/support/thread', {
+    ...actor,
+    ...(before ? { before } : {})
+  }, { timeoutMs: LICENSE_VERIFY_TIMEOUT_MS })
 }
 
 export async function postCentralSupportMessage(actor, message) {

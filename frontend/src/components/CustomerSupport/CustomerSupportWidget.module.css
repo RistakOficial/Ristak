@@ -12,6 +12,10 @@
   bottom: calc(4.5rem + env(safe-area-inset-bottom));
 }
 
+.history {
+  text-align: center;
+}
+
 .thread {
   display: flex;
   flex-direction: column;
@@ -21,6 +25,7 @@
   max-height: min(23rem, 44dvh);
   padding-block: 0.75rem;
   overflow-y: auto;
+  overflow-anchor: none;
   overscroll-behavior: contain;
 }
 
