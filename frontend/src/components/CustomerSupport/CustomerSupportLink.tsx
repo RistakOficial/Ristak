@@ -7,7 +7,7 @@ export function CustomerSupportLink({ whatsappNumber }: { whatsappNumber?: strin
     : null
 
   return (
-    <a href={whatsappUrl || 'https://ristak.mx/soporte'} target="_blank" rel="noopener noreferrer" data-btn="" data-v="secondary" data-size="sm">
+    <a href={whatsappUrl || 'https://www.ristak.com/soporte'} target="_blank" rel="noopener noreferrer" data-btn="" data-v="secondary" data-size="sm">
       {whatsappUrl ? <FaWhatsapp size={16} aria-hidden="true" /> : <ExternalLink size={14} aria-hidden="true" />}
       {whatsappUrl ? 'Abrir WhatsApp' : 'Contactar a soporte'}
     </a>
