@@ -15,7 +15,7 @@ import {
   isWhatsAppApiHistoryBackfillPending,
   isWhatsAppQrConnected
 } from '../services/integrationConnectionStateService.js'
-import { isLicenseEnforced } from '../services/licenseService.js'
+import { canReportIntegrationHealth } from '../services/integrationHealthReportsService.js'
 import { startIntegrationHealthReportsCron, stopIntegrationHealthReportsCron } from './integrationHealthReports.cron.js'
 import { startGigstackInvoiceJobsCron, stopGigstackInvoiceJobsCron } from './gigstackInvoiceJobs.cron.js'
 import { startConektaPaymentPlansCron, stopConektaPaymentPlansCron } from './conektaPaymentPlans.cron.js'
@@ -56,7 +56,7 @@ export function registerIntegrationCrons() {
     name: 'integration-health-reports',
     label: 'Avisos de conexión al Installer',
     provider: 'installer-license',
-    isEnabled: isLicenseEnforced,
+    isEnabled: canReportIntegrationHealth,
     start: startIntegrationHealthReportsCron,
     stop: stopIntegrationHealthReportsCron
   })

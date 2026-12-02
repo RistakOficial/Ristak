@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { db } from '../config/database.js'
-import { isLicenseEnforced, reportCentralIntegrationHealth } from './licenseService.js'
 import { parseStoredUtcDateTime } from '../utils/dateUtils.js'
 
 const SOURCES = {
@@ -30,11 +29,21 @@ const FIRST_RETRY_MS = 60_000
 const MAX_RETRY_MS = 60 * FIRST_RETRY_MS
 const BATCH_LIMIT = 8
 
+export async function canReportIntegrationHealth() {
+  const { isLicenseEnforced } = await import('./licenseService.js')
+  return isLicenseEnforced()
+}
+
+async function sendCentralReport(event) {
+  const { reportCentralIntegrationHealth } = await import('./licenseService.js')
+  return reportCentralIntegrationHealth(event)
+}
+
 export async function recordIntegrationHealthTransition(source, sourceId, state, occurredAt, {
   database = db,
-  managed = isLicenseEnforced
+  managed = canReportIntegrationHealth
 } = {}) {
-  if (!managed() || !Object.hasOwn(SOURCES, source) || typeof sourceId !== 'string' || !sourceId) return
+  if (!await managed() || !Object.hasOwn(SOURCES, source) || typeof sourceId !== 'string' || !sourceId) return
   if (state !== 'connected' && state !== 'disconnected') return
   const instant = parseStoredUtcDateTime(occurredAt)?.toISO()
   if (!instant) return
@@ -65,7 +74,7 @@ export async function recordIntegrationHealthTransition(source, sourceId, state,
 
 export async function drainPendingIntegrationHealthReports({
   database = db,
-  send = reportCentralIntegrationHealth,
+  send = sendCentralReport,
   leaseValid = () => true,
   now = Date.now
 } = {}) {
