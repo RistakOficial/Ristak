@@ -74,7 +74,7 @@ export function createOpenAIModelCatalogService({
         if (!models.length) throw new Error('empty_catalog')
         cache = { credentialFingerprint, models, checkedAt, refreshedAt: now(), status: 'ready' }
       } catch (error) {
-        if (error?.code === 'invalid_api_key' && cache.refreshedAt !== null) connectionState = 'disconnected'
+        if (error?.code === 'invalid_api_key' && Number.isFinite(cache.refreshedAt)) connectionState = 'disconnected'
         // Keep the last successful list, and avoid hitting a failing API on
         // every page load. The next daily attempt can recover automatically.
         cache = { ...cache, checkedAt, status: 'unavailable' }

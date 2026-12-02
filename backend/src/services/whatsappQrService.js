@@ -2995,7 +2995,7 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
             lastError: message,
             lastDisconnectedAt: disconnectedAt
           })
-          if (session?.last_connected_at) {
+          if (session?.last_connected_at && (startedWithRegisteredAuth || live?.connected)) {
             await recordIntegrationHealthTransition('whatsapp-qr', phone.id, 'disconnected', disconnectedAt)
           }
         })
