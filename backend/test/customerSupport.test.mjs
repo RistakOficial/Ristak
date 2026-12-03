@@ -28,6 +28,7 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
   }
   const read = []
   const sent = []
+  let configStatus = 200
   const cursor = Buffer.from(JSON.stringify(['2030-01-01T12:00:00.000Z', randomUUID()])).toString('base64url')
   const reply = { id: 'support-reply', direction: 'support', text: 'Te ayudamos', createdAt: '2030-01-01T12:00:00.000Z' }
   const earlier = { id: 'support-first', direction: 'customer', text: 'Necesito ayuda', createdAt: '2030-01-01T11:00:00.000Z' }
@@ -38,7 +39,7 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
   })
   installer.post('/api/license/support/config', (req, res) => {
     read.push(req.body)
-    res.json({ enabled: true, whatsappNumber: '+12025550172' })
+    res.status(configStatus).json({ enabled: true, whatsappNumber: '+12025550172' })
   })
   installer.post('/api/license/support/thread', (req, res) => {
     read.push(req.body)
@@ -85,9 +86,20 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
   })
 
   assert.equal((await send(null, { messageId, text: 'Sin sesión' })).status, 401)
-  assert.equal((await send(generatePersistentSupportToken({ userId: user.id }), { messageId, text: 'Admin' })).status, 403)
   const token = generateToken({ userId: user.id })
-  const get = path => fetch(`${url}/${path}`, { headers: { Authorization: `Bearer ${token}` } })
+  const supportToken = generatePersistentSupportToken({ userId: user.id })
+  const get = (path, session = token) => fetch(`${url}/${path}`, { headers: { Authorization: `Bearer ${session}` } })
+  assert.equal((await fetch(`${url}/config`)).status, 401)
+  assert.equal((await send(supportToken, { messageId, text: 'Admin' })).status, 403)
+  assert.equal((await get('thread', supportToken)).status, 403)
+  assert.deepEqual(await (await get('config', supportToken)).json(), {
+    enabled: false, whatsappNumber: '+12025550172', reason: 'support_session'
+  })
+  configStatus = 503
+  assert.deepEqual(await (await get('config', supportToken)).json(), {
+    enabled: false, whatsappNumber: null, reason: 'support_session'
+  })
+  configStatus = 200
   assert.deepEqual(await (await get('config')).json(), { enabled: true, whatsappNumber: '+12025550172' })
   assert.deepEqual(await (await get('thread?actorId=tercero')).json(), {
     messages: [reply], nextCursor: cursor
@@ -120,6 +132,8 @@ test('el puente de soporte usa la sesión real y conserva la llave de un reinten
     actorEmail: 'cliente@example.com'
   }
   assert.deepEqual(read, [
+    install,
+    install,
     install,
     { ...install, ...actor },
     { ...install, ...actor, before: cursor },

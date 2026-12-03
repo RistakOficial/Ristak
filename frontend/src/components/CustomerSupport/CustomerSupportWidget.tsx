@@ -26,7 +26,7 @@ const excludedPaths = new Set([
   '/oauth/authorize', '/mcp/actions/confirm'
 ])
 
-type SupportConfig = { enabled: boolean; whatsappNumber: string | null }
+type SupportConfig = { enabled: boolean; whatsappNumber: string | null; reason?: 'support_session' }
 type SupportMessage = {
   id: string
   direction: 'customer' | 'support'
@@ -221,7 +221,9 @@ function SupportChat({ suspended, raiseLauncher }: { suspended: boolean; raiseLa
             </Button>
           </div>
         ) : !config ? <Loading compact message="Abriendo soporte…" /> : !config.enabled ? (
-          <p>Usa la página de soporte para ponerte en contacto con nosotros.</p>
+          <p>{config.reason === 'support_session'
+            ? 'Estás en una sesión de administrador de soporte. Para usar el chat de esta cuenta, entra como cliente.'
+            : 'Usa la página de soporte para ponerte en contacto con nosotros.'}</p>
         ) : (
           <>
             {nextCursor && (

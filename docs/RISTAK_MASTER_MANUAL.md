@@ -2335,6 +2335,11 @@ tiene configurado un número, **Abrir WhatsApp** lleva al usuario a
 WhatsApp para iniciar una conversación por ese canal. La pantalla de licencia
 bloqueada conserva un enlace a la página pública de soporte.
 
+En una sesión de administrador de soporte, el botón explica cómo entrar como
+cliente para usar el chat. El administrador puede abrir el WhatsApp verificado
+o la página pública de soporte. El historial y el envío desde ese hilo
+requieren la sesión del cliente.
+
 El navegador sólo habla con su instancia mediante `/api/support`. El servidor
 valida la sesión, obtiene la identidad del usuario y envía las solicitudes a
 `/api/license/support` con las credenciales existentes de la instalación. Los

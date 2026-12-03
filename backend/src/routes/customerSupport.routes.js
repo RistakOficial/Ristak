@@ -18,12 +18,6 @@ router.use((_req, res, next) => {
   next()
 })
 router.use(requireAuth)
-router.use((req, res, next) => {
-  // El acceso global de soporte entra con la identidad local del dueño. Ese
-  // acceso se usa para diagnóstico y no para operar el hilo privado del cliente.
-  if (req.user.supportAccess === true) return res.status(403).json({ error: 'El chat de soporte requiere tu sesión de cliente.' })
-  next()
-})
 
 function actorFromSession(user) {
   return {
@@ -52,17 +46,27 @@ function centralFailure(res, error) {
   return res.status(503).json({ error: 'No pudimos conectar con el chat de soporte. Intenta de nuevo en unos minutos.' })
 }
 
-router.get('/config', async (_req, res) => {
+router.get('/config', async (req, res) => {
+  const supportSession = req.user.supportAccess === true
+  const unavailable = { enabled: false, whatsappNumber: null, ...(supportSession ? { reason: 'support_session' } : {}) }
   try {
     const config = await fetchCentralSupportConfig()
     res.json({
-      enabled: config.enabled === true,
+      ...unavailable,
+      enabled: !supportSession && config.enabled === true,
       whatsappNumber: PHONE_NUMBER.test(config.whatsappNumber || '') ? config.whatsappNumber : null
     })
   } catch (error) {
-    if (error?.status === 404) return res.json({ enabled: false, whatsappNumber: null })
+    if (supportSession || error?.status === 404) return res.json(unavailable)
     return centralFailure(res, error)
   }
+})
+
+router.use((req, res, next) => {
+  // El administrador de soporte entra con la identidad local del cliente.
+  // Puede consultar el contacto público, pero no leer ni escribir su hilo.
+  if (req.user.supportAccess === true) return res.status(403).json({ error: 'El chat de soporte requiere tu sesión de cliente.' })
+  next()
 })
 
 router.get('/thread', async (req, res) => {
