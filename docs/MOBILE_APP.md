@@ -179,6 +179,13 @@ táctil o de rueda hacia el historial, y consume ese permiso una sola vez. En
 el historial por pagina. Ningun cliente debe armar historial solo porque ya
 establecio el ancla inferior.
 
+En la web móvil (`/movil`), el hilo abierto pide los mensajes al recibir un
+aviso de ese contacto, aunque la lista siga cargando. La bandeja agrupa los
+avisos durante 80 ms desde el primero. Si ya había una consulta en marcha,
+la actualiza al terminar. Tras un corte de la conexión de eventos, se consulta
+otra vez la bandeja y el hilo abierto. La conexión inicial conserva su carga
+normal.
+
 Recepcion viva del chat nativo: `mobile/` debe suscribirse a
 `/api/chat-events/stream` con la misma sesion bearer que usa para REST. Cada
 `chat_message` aplica inmediatamente sus metadatos a la fila existente

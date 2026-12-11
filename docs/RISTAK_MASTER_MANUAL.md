@@ -4082,6 +4082,15 @@ API, cuenta o sesion cancelan timers y generaciones viejas. Si se pierde el
 stream por proxy, reconexion o app suspendida, la recuperacion ocurre sin spinner
 ni salto de scroll.
 
+En la web, la bandeja y la conversación abierta se actualizan por separado.
+En escritorio, si llega un mensaje del chat abierto y enseguida otro de un
+contacto distinto, la lista y el hilo se vuelven a consultar. La ventana de
+80 ms se cuenta desde el primer aviso. Los siguientes no la prolongan. Si el
+mensaje llega durante una lectura, al terminar se solicita una copia nueva.
+Tanto `/chat` como `/movil` recuperan la bandeja y el chat abierto al
+restablecerse la conexión de eventos, sin esperar al sondeo periódico. Una
+reconexión consulta el historial guardado y nunca reenvía mensajes.
+
 En mensajes entrantes de QR, YCloud y Meta Direct, persistencia, unread y SSE se
 confirman antes de esperar push. QR y YCloud disparan la entrega best-effort
 fuera de su ruta critica. Meta Direct inserta un job `push` en el outbox backend

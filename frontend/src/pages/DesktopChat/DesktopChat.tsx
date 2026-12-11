@@ -142,6 +142,7 @@ import {
   getOldestJourneyMessageCursor,
   type JourneyEvent
 } from '@/services/contactsService'
+import { ChatLiveRefresh } from '@/services/chatLiveRefresh'
 import { createDesktopChatConversationRequestCoordinator } from '@/services/desktopChatConversationRequest'
 import { subscribeToChatLiveEvents, reportViewing, type ChatLiveEvent } from '@/services/chatLiveEventsService'
 import { emailService } from '@/services/emailService'
@@ -471,7 +472,6 @@ const CHAT_PERSISTENT_CACHE_PREFIXES = [
 const CHAT_CONVERSATION_MESSAGE_LIMIT = 50
 const CHAT_FALLBACK_REFRESH_INTERVAL_MS = 30_000
 const CHAT_HEALTHY_RECONCILE_INTERVAL_MS = 2 * 60_000
-const CHAT_LIVE_REFRESH_DEBOUNCE_MS = 80
 const CHAT_ACTIVITY_REFRESH_INTERVAL_MS = 30_000
 const MESSAGE_REACTION_EMOJIS = ['❤️', '👍', '😂', '😮', '🙏']
 const MESSAGE_REACTION_PICKER_EMOJIS = [
@@ -3284,9 +3284,8 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
   const olderMessagesLoadingRef = useRef(false)
   const conversationHasOlderMessagesRef = useRef(false)
   const conversationHistoryExhaustedContactIdRef = useRef<string | null>(null)
-  const chatLiveRefreshTimeoutRef = useRef<number | null>(null)
-  const chatLiveRefreshInFlightRef = useRef(false)
-  const chatLiveRefreshQueuedRef = useRef(false)
+  const [liveInbox] = useState(() => new ChatLiveRefresh())
+  const [liveThread] = useState(() => new ChatLiveRefresh())
   const chatLiveConnectedRef = useRef(false)
   const chatLastFallbackReconcileAtRef = useRef(Date.now())
   const archivedChatIdSetRef = useRef<Set<string>>(new Set())
@@ -4579,6 +4578,7 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
       chatsRequestRef.current = controller
     }
 
+    const finishInboxRead = append ? null : liveInbox.beginRead()
     const fetchChatPage = async (cursor: ChatListKeysetCursor | null) => {
       const data = await apiClient.get<DesktopChatContact[]>('/contacts/chats', {
         params: {
@@ -4789,11 +4789,12 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
       } else {
         if (chatsRequestRef.current === controller) {
           chatsRequestRef.current = null
+          finishInboxRead?.()
         }
         setChatsLoading(false)
       }
     }
-  }, [chatQuery, embeddedMode])
+  }, [chatQuery, embeddedMode, liveInbox])
 
   useEffect(() => {
     const goalCompletedUnreviewed = chatFilter === 'agent'
@@ -4843,6 +4844,7 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
       contactId,
       silent ? 'background' : 'foreground',
       async (signal) => {
+    const finishThreadRead = liveThread.beginRead()
     const loadGeneration = conversationLoadGenerationRef.current + 1
     conversationLoadGenerationRef.current = loadGeneration
     const isCurrentConversationLoad = () => (
@@ -4965,6 +4967,7 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
         setMessagesError('No se pudo cargar la conversación.')
       }
     } finally {
+      finishThreadRead()
       if (!isCurrentConversationLoad()) return
       if (!messagesLoaded) {
         setMessagesLoading(false)
@@ -4974,7 +4977,7 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
     }
       }
     )
-  }, [conversationRequestCoordinator])
+  }, [conversationRequestCoordinator, liveThread])
 
   const loadOlderConversationMessages = useCallback(async (contactId: string) => {
     if (!contactId) return
@@ -5148,68 +5151,40 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
     return () => window.clearInterval(intervalId)
   }, [loadChats, loadConversation])
 
-  const refreshFromLiveChatEvent = useCallback((event?: ChatLiveEvent) => {
-    if (chatLiveRefreshTimeoutRef.current !== null) {
-      window.clearTimeout(chatLiveRefreshTimeoutRef.current)
-    }
-
-    chatLiveRefreshTimeoutRef.current = window.setTimeout(() => {
-      chatLiveRefreshTimeoutRef.current = null
-      if (chatLiveRefreshInFlightRef.current) {
-        chatLiveRefreshQueuedRef.current = true
-        return
-      }
-
-      chatLiveRefreshInFlightRef.current = true
-      const eventContactId = event?.contactId || ''
-      const openContactId = activeContactIdRef.current
-      const shouldRefreshOpenConversation = Boolean(
-        openContactId &&
-        (!eventContactId || eventContactId === openContactId)
-      )
-
-      Promise.all([
-        loadChats({ silent: true }),
-        shouldRefreshOpenConversation
-          ? loadConversation(openContactId, { silent: true })
-          : Promise.resolve()
-      ])
-        .finally(() => {
-          chatLiveRefreshInFlightRef.current = false
-          if (chatLiveRefreshQueuedRef.current) {
-            chatLiveRefreshQueuedRef.current = false
-            refreshFromLiveChatEvent()
-          }
-        })
-    }, CHAT_LIVE_REFRESH_DEBOUNCE_MS)
-  }, [loadChats, loadConversation])
+  // La bandeja y el hilo tienen lecturas independientes. La actividad de otro
+  // contacto no debe cancelar el aviso del hilo abierto ni retrasar su lectura.
+  const reloadLiveInbox = React.useEffectEvent(() => {
+    void loadChats({ silent: true })
+  })
 
   useEffect(() => {
-    return subscribeToChatLiveEvents({
-      onMessage: refreshFromLiveChatEvent,
-      onDataChanged: refreshFromLiveChatEvent,
+    const refresh = (event?: ChatLiveEvent) => {
+      liveInbox.request(reloadLiveInbox)
+      liveThread.requestOpenThread(event?.contactId, activeContactIdRef, (openId) => {
+        void loadConversation(openId, { silent: true })
+      })
+    }
+    const unsubscribe = subscribeToChatLiveEvents({
+      onMessage: refresh,
+      onDataChanged: refresh,
+      onReconnect: refresh,
       onStatusChange: (status) => {
         chatLiveConnectedRef.current = status === 'connected'
       }
     })
-  }, [refreshFromLiveChatEvent])
-
-  // Al volver a la app/pestaña (o tras despertar de 2º plano) reconciliamos de
-  // inmediato lista + conversación abierta. Cubre el caso clásico: el stream SSE
-  // se congeló mientras la ventana estaba en 2º plano, llegó la notificación
-  // push, y al regresar el globo debe estar ya, sin tener que salir y entrar.
-  useEffect(() => {
     const reconcileOnReturn = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      refreshFromLiveChatEvent()
+      if (document.visibilityState !== 'hidden') refresh()
     }
     window.addEventListener('focus', reconcileOnReturn)
     document.addEventListener('visibilitychange', reconcileOnReturn)
     return () => {
+      unsubscribe()
+      liveInbox.reset()
+      liveThread.reset()
       window.removeEventListener('focus', reconcileOnReturn)
       document.removeEventListener('visibilitychange', reconcileOnReturn)
     }
-  }, [refreshFromLiveChatEvent])
+  }, [liveInbox, liveThread, loadConversation])
 
   // (Presencia) Le reportamos al backend qué contacto tengo abierto y si la app
   // está al frente, para que NO me llegue push del chat que estoy viendo (solo a
@@ -5335,10 +5310,6 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
     chatsRequestRef.current?.abort()
     chatListLoadMoreRequestRef.current?.abort()
     conversationRequestCoordinator.scheduleAbort()
-    if (chatLiveRefreshTimeoutRef.current !== null) {
-      window.clearTimeout(chatLiveRefreshTimeoutRef.current)
-      chatLiveRefreshTimeoutRef.current = null
-    }
   }, [conversationRequestCoordinator])
 
   useEffect(() => {
@@ -5347,6 +5318,7 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
 
   useLayoutEffect(() => {
     if (!activeContactId) {
+      liveThread.reset()
       conversationRequestCoordinator.abort()
       openingConversationScrollContactIdRef.current = ''
       scrollContactIdRef.current = ''
@@ -5373,7 +5345,7 @@ export const DesktopChat: React.FC<DesktopChatProps> = ({ embeddedContact = null
     setAgentHistoryExpanded(false)
     void loadConversation(activeContactId)
     return () => conversationRequestCoordinator.scheduleAbort(activeContactId)
-  }, [activeContactId, conversationRequestCoordinator, loadConversation])
+  }, [activeContactId, conversationRequestCoordinator, liveThread, loadConversation])
 
   const updateMessagePaneBottomLock = useCallback(() => {
     const pane = messagePaneRef.current

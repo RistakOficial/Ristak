@@ -206,7 +206,8 @@ import {
   readCachedCalendars,
   writeCachedCalendars
 } from '@/services/calendarOfflineStore'
-import { subscribeToChatLiveEvents, reportViewing } from '@/services/chatLiveEventsService'
+import { subscribeToChatLiveEvents, reportViewing, type ChatLiveEvent } from '@/services/chatLiveEventsService'
+import { ChatLiveRefresh } from '@/services/chatLiveRefresh'
 import { contactTagsService, type ContactTag } from '@/services/contactTagsService'
 import {
   compareLosslessNumericCursorValues,
@@ -5649,15 +5650,11 @@ export const PhoneChat: React.FC = () => {
   const voiceAnalyserRef = useRef<AnalyserNode | null>(null)
   const voiceAnimationFrameRef = useRef<number | null>(null)
   const voiceLastWaveUpdateRef = useRef(0)
-  const chatInboxRefreshInFlightRef = useRef(false)
+  const [liveInbox] = useState(() => new ChatLiveRefresh())
   const chatLiveConnectedRef = useRef(false)
   const chatLastInboxReconcileAtRef = useRef(Date.now())
   const chatLastThreadReconcileAtRef = useRef(Date.now())
   const pendingRealtimePreviewMessagesRef = useRef<Record<string, ChatMessage>>({})
-  // Si llega un evento mientras ya hay un refresh en curso, NO lo descartamos:
-  // encolamos un re-run con el contactId más reciente (igual que el escritorio).
-  const chatInboxRefreshQueuedRef = useRef(false)
-  const chatInboxRefreshQueuedContactIdRef = useRef('')
   const chatPullRefreshHandlerRef = useRef<((payload: PhonePullReleasePayload) => void) | null>(null)
   const handlePhonePullRelease = useCallback((payload: PhonePullReleasePayload) => {
     chatPullRefreshHandlerRef.current?.(payload)
@@ -7799,6 +7796,7 @@ export const PhoneChat: React.FC = () => {
       return Array.isArray(data) ? data : []
     }
 
+    const finishInboxRead = append ? null : liveInbox.beginRead()
     try {
       if (append) {
         const cursor = appendCursor as ChatListKeysetCursor
@@ -7944,6 +7942,7 @@ export const PhoneChat: React.FC = () => {
       } else {
         if (chatsRequestRef.current === controller) {
           chatsRequestRef.current = null
+          finishInboxRead?.()
           setChatsLoading(false)
           setChatsRefreshing(false)
         }
@@ -7952,6 +7951,7 @@ export const PhoneChat: React.FC = () => {
   }, [
     applyLoadedChats,
     chatQuery,
+    liveInbox,
     effectiveSelectedChatPhone,
     effectiveSelectedChatPhoneId,
     locationId,
@@ -8884,61 +8884,36 @@ export const PhoneChat: React.FC = () => {
     delete pendingRealtimePreviewMessagesRef.current[activeContact.id]
   }, [accessState, activeContact?.id, applyRealtimePreviewMessage, conversationOpen])
 
-  const refreshChatInboxNow = useCallback(async (options: { contactId?: string; showIndicator?: boolean } = {}) => {
+  const reloadInbox = useCallback(() => Promise.all([
+    loadChats({ silent: true, useCache: false }),
+    loadAgentData({ includeDefinitions: false })
+  ]), [loadChats, loadAgentData])
+
+  const reloadLiveInbox = React.useEffectEvent(() => {
+    if (accessState === 'allowed') void reloadInbox().catch(() => undefined)
+  })
+
+  const refreshChatInboxNow = React.useEffectEvent((contactId?: string) => {
     if (accessState !== 'allowed') return
-    const notificationContactId = options.contactId || ''
-    const openContactId = activeContactIdRef.current
-    const shouldRefreshOpenConversation = Boolean(
-      conversationOpenRef.current &&
-      openContactId &&
-      (!notificationContactId || notificationContactId === openContactId)
-    )
-
-    if (chatInboxRefreshInFlightRef.current) {
-      if (shouldRefreshOpenConversation && openContactId) {
-        void loadConversation(openContactId, { silent: true, useCache: false })
-      }
-      // Ya hay un refresh en curso: en vez de descartar este evento (bug que
-      // hacía que un mensaje llegado a mitad de refresh nunca apareciera en el
-      // hilo abierto hasta salir/entrar), lo encolamos y re-corremos al terminar
-      // con el contactId más reciente.
-      chatInboxRefreshQueuedRef.current = true
-      if (options.contactId) chatInboxRefreshQueuedContactIdRef.current = options.contactId
-      return
+    liveInbox.request(reloadLiveInbox)
+    // El hilo tiene su propia cola de lecturas y no espera a la bandeja.
+    const openId = activeContactIdRef.current
+    if (!openId || (contactId && contactId !== openId)) return
+    if (conversationOpenRef.current) {
+      void loadConversation(openId, { silent: true, useCache: false }).catch(() => undefined)
     }
-
-    chatInboxRefreshInFlightRef.current = true
-    const showIndicator = options.showIndicator === true
-    if (showIndicator) setChatsRefreshing(true)
-
-    try {
-      await Promise.all([
-        loadChats({ silent: true, useCache: false }),
-        loadAgentData({ includeDefinitions: false }),
-        shouldRefreshOpenConversation && openContactId
-          ? loadConversation(openContactId, { silent: true, useCache: false })
-          : Promise.resolve()
-      ])
-    } finally {
-      chatInboxRefreshInFlightRef.current = false
-      if (showIndicator) setChatsRefreshing(false)
-      if (chatInboxRefreshQueuedRef.current) {
-        chatInboxRefreshQueuedRef.current = false
-        const queuedContactId = chatInboxRefreshQueuedContactIdRef.current
-        chatInboxRefreshQueuedContactIdRef.current = ''
-        void refreshChatInboxNow(queuedContactId ? { contactId: queuedContactId } : {})
-      }
-    }
-  }, [accessState, loadAgentData, loadChats, loadConversation])
+    void refreshActiveContactDetails(openId).catch(() => undefined)
+  })
 
   const handleChatPullRefreshRelease = useCallback((payload: PhonePullReleasePayload) => {
     if (payload.edge !== 'top') return
     if (payload.scrollable.getAttribute('data-phone-chat-list-scroll') !== 'true') return
-    if (conversationVisible || chatsLoading || chatsRefreshing) return
+    if (accessState !== 'allowed' || conversationVisible || chatsLoading || chatsRefreshing) return
 
     suppressNextChatClick(520)
-    refreshChatInboxNow({ showIndicator: true }).catch(() => undefined)
-  }, [chatsLoading, chatsRefreshing, conversationVisible, refreshChatInboxNow, suppressNextChatClick])
+    setChatsRefreshing(true)
+    void reloadInbox().catch(() => undefined).finally(() => setChatsRefreshing(false))
+  }, [accessState, chatsLoading, chatsRefreshing, conversationVisible, reloadInbox, suppressNextChatClick])
 
   chatPullRefreshHandlerRef.current = handleChatPullRefreshRelease
 
@@ -9870,12 +9845,7 @@ export const PhoneChat: React.FC = () => {
       if (!isChatNotificationPayload(payload)) return
       const contactId = getMobileNotificationContactId(payload)
       applyRealtimePreviewMessage(contactId, buildNotificationPreviewMessage(payload, contactId))
-      refreshChatInboxNow({
-        contactId
-      }).catch(() => undefined)
-      if (activeContactIdRef.current === contactId) {
-        refreshActiveContactDetails(contactId).catch(() => undefined)
-      }
+      refreshChatInboxNow(contactId)
     }
 
     const handleNativeNotification = (event: Event) => {
@@ -9895,29 +9865,25 @@ export const PhoneChat: React.FC = () => {
       window.removeEventListener(MOBILE_APP_NOTIFICATION_EVENT, handleNativeNotification)
       navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage)
     }
-  }, [accessState, applyRealtimePreviewMessage, refreshActiveContactDetails, refreshChatInboxNow])
+  }, [accessState, applyRealtimePreviewMessage])
 
   useEffect(() => {
     if (accessState !== 'allowed') return
 
-    return subscribeToChatLiveEvents({
-      onMessage: (event) => {
-        refreshChatInboxNow({ contactId: event.contactId }).catch(() => undefined)
-        if (activeContactIdRef.current === event.contactId) {
-          refreshActiveContactDetails(event.contactId).catch(() => undefined)
-        }
-      },
-      onDataChanged: (event) => {
-        refreshChatInboxNow({ contactId: event.contactId }).catch(() => undefined)
-        if (activeContactIdRef.current === event.contactId) {
-          refreshActiveContactDetails(event.contactId).catch(() => undefined)
-        }
-      },
+    const refresh = (event?: ChatLiveEvent) => refreshChatInboxNow(event?.contactId)
+    const unsubscribe = subscribeToChatLiveEvents({
+      onMessage: refresh,
+      onDataChanged: refresh,
+      onReconnect: refresh,
       onStatusChange: (status) => {
         chatLiveConnectedRef.current = status === 'connected'
       }
     })
-  }, [accessState, refreshActiveContactDetails, refreshChatInboxNow])
+    return () => {
+      unsubscribe()
+      liveInbox.reset()
+    }
+  }, [accessState, liveInbox])
 
   // (Presencia) Reportamos al backend qué contacto tengo abierto y si la app está
   // al frente, para no recibir push del chat que estoy viendo (solo yo; los demás

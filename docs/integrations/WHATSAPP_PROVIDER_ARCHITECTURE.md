@@ -307,6 +307,16 @@ el error anterior. Un `sent/pending` no borra un rechazo y un error tardío no
 revierte una entrega/lectura probada; el UPDATE aplica esa prioridad de forma
 atómica para acuses concurrentes. Un mensaje eliminado sigue siendo terminal.
 
+Para medir la recepción por QR, filtrar por `transport=qr` y distinguir
+`whatsapp.qr.message.received` de `whatsapp.qr.message.synced`. El primero
+registra un entrante. El segundo refleja en Ristak un envío observado en
+WhatsApp Web. Comparar la hora de WhatsApp (con precisión de segundos) con
+`created_at` mide el registro en Ristak. El primer `receivedAt` de
+`chat_message` para ese ID indica cuándo el servidor produjo el aviso para el
+chat. Para acreditar la entrega al destinatario, usar el acuse de WhatsApp
+del mismo mensaje. La hora en que apareció en una pantalla requiere una
+medición en ese dispositivo.
+
 Compatibilidad histórica:
 
 - `ycloud_message_id` solo guarda IDs de YCloud por transporte API.

@@ -263,6 +263,9 @@ Si dudas si algo debe existir, vuelve al codigo original. No confies en memoria.
     precargado y revalida sin borrar filas; una respuesta corta o vacia sigue
     siendo autoritativa para retirar fantasmas.
 - [x] Replicar recepcion viva de chat.
+  - En `/movil`, comprobar que la bandeja y el hilo abierto recuperan mensajes
+    tras un corte de SSE y que la carga de la lista no retrasa la conversación.
+    La primera conexión no debe duplicar la consulta inicial.
   - Avance: `mobile/` escucha `/api/chat-events/stream` con bearer, aplica el
     timestamp/direccion/canal/unread y promueve la fila local antes del REST;
     despues reconcilia sin calentamiento de avatares, con timeout, abort y

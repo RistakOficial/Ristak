@@ -30,6 +30,7 @@ interface SubscribeOptions {
   onDataChanged?: (event: ChatLiveDataChangedEvent) => void
   onError?: (error: unknown) => void
   onStatusChange?: (status: ChatLiveConnectionStatus) => void
+  onReconnect?: () => void
 }
 
 export type ChatLiveConnectionStatus = 'connecting' | 'connected' | 'stale' | 'disconnected'
@@ -166,7 +167,7 @@ function dispatchFrame(frame: string, options: SubscribeOptions) {
 async function readEventStream(
   stream: ReadableStream<Uint8Array>,
   options: SubscribeOptions,
-  onActivity: () => void
+  onActivity: () => boolean
 ) {
   const reader = stream.getReader()
   const decoder = new TextDecoder()
@@ -175,8 +176,7 @@ async function readEventStream(
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
-      onActivity()
+      if (done || !onActivity()) break
 
       buffer += decoder.decode(value, { stream: true })
       const frames = buffer.split(/\r?\n\r?\n/)
@@ -203,11 +203,19 @@ export function subscribeToChatLiveEvents(options: SubscribeOptions) {
   let controller: AbortController | null = null
   let lastActivityAt = 0
   let currentStatus: ChatLiveConnectionStatus | null = null
+  let connectedOnce = false
 
   const publishStatus = (status: ChatLiveConnectionStatus) => {
     if (currentStatus === status) return
     currentStatus = status
     options.onStatusChange?.(status)
+    if (status !== 'connected') return
+    // El servidor no reproduce los eventos perdidos durante una desconexión.
+    if (connectedOnce && options.onReconnect) {
+      invalidateRistakApiReadCache({ pathPrefixes: CHAT_LIVE_CACHE_PATHS, abortInflight: false })
+      options.onReconnect()
+    }
+    connectedOnce = true
   }
 
   const stopWatchdog = () => {
@@ -218,8 +226,10 @@ export function subscribeToChatLiveEvents(options: SubscribeOptions) {
   }
 
   const markActivity = () => {
+    if (stopped || controller?.signal.aborted) return false
     lastActivityAt = Date.now()
     publishStatus('connected')
+    return !stopped
   }
 
   const startWatchdog = () => {
@@ -253,12 +263,13 @@ export function subscribeToChatLiveEvents(options: SubscribeOptions) {
         signal: controller.signal
       })
 
+      if (stopped || controller.signal.aborted) return
       if (!response.ok || !response.body) {
         throw new Error(`Chat live stream unavailable: ${response.status}`)
       }
 
       reconnectMs = INITIAL_RECONNECT_MS
-      markActivity()
+      if (!markActivity()) return
       startWatchdog()
       await readEventStream(response.body, options, markActivity)
     } catch (error) {
