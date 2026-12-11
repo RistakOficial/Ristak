@@ -162,3 +162,18 @@ export function publishChatDataChangedEvent(input = {}, { recordBusinessEvent = 
 export function getChatLiveClientCount() {
   return clients.size
 }
+
+// Los avisos viven en este proceso. Un stream del servidor anterior seguiría
+// emitiendo latidos sanos aunque los mensajes ya los reciba el nuevo servidor.
+export function endChatLiveStreamsForDeploy() {
+  for (const [clientId, { res }] of [...clients]) {
+    cleanupClient(clientId)
+    if (res.writableEnded || res.destroyed) continue
+    try {
+      res.end()
+    } catch {
+      // Una pestaña que se acaba de cerrar no debe bloquear a las demás.
+      res.destroy?.()
+    }
+  }
+}

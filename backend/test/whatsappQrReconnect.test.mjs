@@ -11,8 +11,11 @@ import {
   setBaileysRuntimeForTest,
   startWhatsAppQrConnection,
   setWhatsAppQrReconnectDelayForTest,
+  yieldIdleWhatsAppQrSession,
   shutdownWhatsAppQrService
 } from '../src/services/whatsappQrService.js'
+import { getDistributedLockOwnerId } from '../src/utils/distributedLock.js'
+import { handleQrDeploymentRequest, QR_WATCHDOG_LOCK, resumeQrSessionsAtBoot } from '../src/services/whatsappQrDeployment.js'
 import { createWhatsAppQrPhoneNumber, deleteWhatsAppQrPhoneNumber, disconnectWhatsAppPhoneNumber } from '../src/services/whatsappApiService.js'
 import { getChatContacts } from '../src/controllers/contactsController.js'
 
@@ -225,6 +228,123 @@ test('resumeWhatsAppQrSessions no abre otra sesión si un lease vigente pertenec
     assert.equal(result.resumed, 0)
     assert.equal(sockets.length, 0)
     assert.equal(lock.owner_id, 'other-render-instance')
+  })
+})
+
+test('el arranque toma el QR al liberarse, con el estado actualizado y sin esperar otro mensaje', async () => {
+  await withQrFixture({}, async ({ phoneNumberId }) => {
+    const sockets = []
+    setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets))
+    const lock = `whatsapp-qr-session:${phoneNumberId}`
+    await db.run('INSERT INTO distributed_locks (name, owner_id, locked_until) VALUES (?, ?, ?)',
+      [lock, 'other-render-instance', sqlFuture()])
+    const signal = AbortSignal.timeout(5000)
+    let checked = 0
+    const result = await resumeQrSessionsAtBoot({
+      signal,
+      isActive: () => !signal.aborted,
+      canResume: async () => {
+        if (++checked === 1) {
+          assert.equal(sockets.length, 0)
+          await db.run("UPDATE whatsapp_qr_auth_state SET value_json = ? WHERE phone_number_id = ? AND auth_key = 'creds'",
+            [JSON.stringify({ registered: true, accountSyncCounter: 7 }), phoneNumberId])
+          await db.run('UPDATE distributed_locks SET locked_until = CURRENT_TIMESTAMP WHERE name = ?', [lock])
+        }
+        return true
+      }
+    })
+    assert.equal(result.resumed, 1)
+    assert.equal(sockets.length, 1)
+    assert.equal(sockets[0].options.auth.creds.accountSyncCounter, 7)
+  })
+})
+
+test('el relevo respeta la desconexión manual de una línea mientras espera', async () => {
+  await withQrFixture({}, async ({ phoneNumberId }) => {
+    const sockets = []
+    setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets))
+    const lock = `whatsapp-qr-session:${phoneNumberId}`
+    await db.run('INSERT INTO distributed_locks (name, owner_id, locked_until) VALUES (?, ?, ?)',
+      [lock, 'other-render-instance', sqlFuture()])
+    const signal = AbortSignal.timeout(5000)
+    const result = await resumeQrSessionsAtBoot({
+      signal,
+      isActive: () => !signal.aborted,
+      canResume: async () => {
+        await db.run('UPDATE whatsapp_api_phone_numbers SET qr_send_enabled = 0 WHERE id = ?', [phoneNumberId])
+        await db.run('UPDATE distributed_locks SET locked_until = CURRENT_TIMESTAMP WHERE name = ?', [lock])
+        return true
+      }
+    })
+    assert.equal(signal.aborted, false)
+    assert.equal(result.resumed, 0)
+    assert.equal(sockets.length, 0)
+  })
+})
+
+test('apagar la integración cancela la espera sin cerrar ni tomar la sesión ajena', async () => {
+  await withQrFixture({}, async ({ phoneNumberId }) => {
+    const sockets = []
+    setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets))
+    const lock = `whatsapp-qr-session:${phoneNumberId}`
+    await db.run('INSERT INTO distributed_locks (name, owner_id, locked_until) VALUES (?, ?, ?)',
+      [lock, 'other-render-instance', sqlFuture()])
+    const controller = new AbortController()
+    const result = await resumeQrSessionsAtBoot({
+      signal: controller.signal,
+      isActive: () => !controller.signal.aborted,
+      canResume: async () => { controller.abort(); return true }
+    })
+    assert.equal(result.resumed, 0)
+    assert.equal(sockets.length, 0)
+    assert.equal((await db.get('SELECT owner_id FROM distributed_locks WHERE name = ?', [lock])).owner_id, 'other-render-instance')
+  })
+})
+
+test('sólo se cede una conexión libre a una versión posterior con el lease de arranque vigente', async () => {
+  await withQrFixture({}, async ({ phoneNumberId }) => {
+    const previousVersion = process.env.APP_VERSION
+    const sender = randomUUID()
+    const target = getDistributedLockOwnerId()
+    const request = (version, overrides) => handleQrDeploymentRequest(JSON.stringify({
+      version, phoneNumberId, sender, target, ...overrides
+    }))
+    try {
+      process.env.APP_VERSION = 'v1.0.99'
+      const sockets = []
+      setBaileysRuntimeForTest(createFakeBaileysRuntime(sockets))
+      await Promise.all([resumeWhatsAppQrSessions(), resumeWhatsAppQrSessions()])
+      assert.equal(sockets.length, 1)
+      await sockets[0].emit('connection.update', { connection: 'open' })
+      assert.equal(await request('v1.0.100'), false)
+      const boot = await db.run(`
+        INSERT INTO distributed_locks (name, owner_id, locked_until) VALUES (?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET owner_id = excluded.owner_id, locked_until = excluded.locked_until
+        WHERE distributed_locks.locked_until <= CURRENT_TIMESTAMP
+      `, [QR_WATCHDOG_LOCK, sender, sqlFuture()])
+      assert.equal(boot.changes, 1)
+      assert.equal(await request('v1.0.98'), false)
+      assert.equal(await request('v1.0.99'), false)
+      assert.equal(await request('v1.0.100', { target: sender }), false)
+      assert.equal(await request('v1.0.100', { sender: randomUUID() }), false)
+      const inbound = sockets[0].emit('messages.upsert', { messages: [] })
+      assert.equal(await yieldIdleWhatsAppQrSession(phoneNumberId), false)
+      await inbound
+      const saving = sockets[0].emit('creds.update', {})
+      assert.equal(await yieldIdleWhatsAppQrSession(phoneNumberId), false)
+      await saving
+      assert.equal(sockets[0].closed, false)
+      assert.equal(await request('v1.0.100'), true)
+      assert.equal(sockets[0].closed, true)
+      assert.equal((await resumeWhatsAppQrSessions()).resumed, 0)
+      assert.equal(sockets.length, 1)
+      const row = await db.get('SELECT status FROM whatsapp_qr_sessions WHERE phone_number_id = ?', [phoneNumberId])
+      assert.equal(row.status, 'connected')
+    } finally {
+      if (previousVersion === undefined) delete process.env.APP_VERSION
+      else process.env.APP_VERSION = previousVersion
+      await db.run('DELETE FROM distributed_locks WHERE name = ? AND owner_id = ?', [QR_WATCHDOG_LOCK, sender])
+    }
   })
 })
 

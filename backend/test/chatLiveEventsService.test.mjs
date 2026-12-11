@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import {
+  endChatLiveStreamsForDeploy,
   getChatLiveClientCount,
   publishChatDataChangedEvent,
   publishChatMessageEvent,
@@ -62,6 +63,29 @@ test('streams chat message events to subscribed clients', () => {
 
   cleanup()
   assert.equal(getChatLiveClientCount(), 0)
+})
+
+test('el relevo termina los streams anteriores una sola vez y deja entrar clientes nuevos', () => {
+  const old = new FakeResponse()
+  const closed = new FakeResponse()
+  let ended = 0
+  old.end = () => { ended++; old.emit('close') }
+  closed.destroyed = true
+  subscribeChatLiveEvents(new EventEmitter(), old)
+  subscribeChatLiveEvents(new EventEmitter(), closed)
+  endChatLiveStreamsForDeploy()
+  endChatLiveStreamsForDeploy()
+  assert.equal(ended, 1)
+  assert.equal(getChatLiveClientCount(), 0)
+  const current = new FakeResponse()
+  const stop = subscribeChatLiveEvents(new EventEmitter(), current)
+  try {
+    publishChatMessageEvent({ contactId: 'active', channel: 'whatsapp', transport: 'qr' })
+    assert.doesNotMatch(old.chunks.join(''), /event: chat_message/)
+    assert.match(current.chunks.join(''), /event: chat_message/)
+  } finally {
+    stop()
+  }
 })
 
 test('streams scheduled message data changes to subscribed clients', () => {

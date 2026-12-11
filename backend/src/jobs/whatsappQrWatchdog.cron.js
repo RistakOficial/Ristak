@@ -1,4 +1,5 @@
 import { resumeWhatsAppQrSessions } from '../services/whatsappQrService.js'
+import { createQrDeploymentListener, QR_WATCHDOG_LOCK, resumeQrSessionsAtBoot } from '../services/whatsappQrDeployment.js'
 import { logger } from '../utils/logger.js'
 import { isDeployShutdownStarted, trackDeployDrainWork } from '../utils/deployDrainTracker.js'
 import { withCronLock } from '../utils/cronLock.js'
@@ -13,6 +14,8 @@ const BOOT_DELAY_MS = 8000
 let started = false
 let bootTimeoutId = null
 let watchdogIntervalId = null
+let bootController = null
+const deploymentListener = createQrDeploymentListener()
 
 /**
  * Mantiene vivas las sesiones de WhatsApp Web (Baileys):
@@ -30,42 +33,54 @@ export function startWhatsAppQrWatchdogCron() {
     return false
   }
   started = true
+  bootController = new AbortController()
+  const { signal } = bootController
+  const isActive = () => !signal.aborted && !isDeployShutdownStarted()
+  const canResume = () => canRunBackgroundJob('whatsapp')
 
-  bootTimeoutId = setTimeout(async () => {
-    if (isDeployShutdownStarted()) return
+  let bootAttempts = 0
+  const runBoot = async () => {
+    if (!isActive()) return
+    bootAttempts++
     try {
-      if (!(await canRunBackgroundJob('whatsapp'))) return
+      if (!(await canResume()) || !isActive()) return
     } catch (error) {
       logger.warn(`[WhatsApp QR] No se pudo validar el plan antes del boot watchdog: ${error.message}`)
       return
     }
+    void deploymentListener.start()
     trackDeployDrainWork(
       'cron:whatsapp-qr-watchdog',
-      () => withCronLock('whatsapp-qr-watchdog', WATCHDOG_INTERVAL_MS, () => resumeWhatsAppQrSessions({ source: 'boot' })),
+      () => withCronLock(QR_WATCHDOG_LOCK, 60_000, ({ isLeaseValid }) => resumeQrSessionsAtBoot({
+        isActive: () => isActive() && isLeaseValid(), canResume, signal
+      }), { failOpen: false }),
       'boot'
     )
-      .then(({ result }) => {
+      .then(({ ran, result }) => {
+        // Si coincidió con la revisión periódica anterior, no perder el arranque.
+        if (!ran && isActive() && bootAttempts < 4) bootTimeoutId = setTimeout(runBoot, 1000)
         if (result?.resumed) logger.info(`[WhatsApp QR] ${result.resumed} sesion(es) de WhatsApp Web reabiertas al arrancar`)
       })
       .catch(error => {
         logger.warn(`[WhatsApp QR] Fallo la reanudacion inicial de sesiones: ${error.message}`)
       })
-  }, BOOT_DELAY_MS)
+  }
+  bootTimeoutId = setTimeout(runBoot, BOOT_DELAY_MS)
 
   watchdogIntervalId = setInterval(async () => {
-    if (isDeployShutdownStarted()) return
+    if (!isActive()) return
     try {
-      if (!(await canRunBackgroundJob('whatsapp'))) return
+      if (!(await canResume()) || !isActive()) return
     } catch (error) {
       logger.warn(`[WhatsApp QR] No se pudo validar el plan antes del watchdog: ${error.message}`)
       return
     }
-    // (WA-003) Lock distribuido: con varias instancias solo una corre el watchdog por tick,
-    // evitando que reabran/reemplacen los mismos sockets Baileys en bucle. TTL = el intervalo
-    // del propio watchdog. Defensivo: con 1 instancia es inofensivo (fail-open en cronLock).
+    void deploymentListener.start()
+    // (WA-003) Sólo una instancia puede reabrir sesiones por ronda.
     trackDeployDrainWork(
       'cron:whatsapp-qr-watchdog',
-      () => withCronLock('whatsapp-qr-watchdog', WATCHDOG_INTERVAL_MS, () => resumeWhatsAppQrSessions({ source: 'watchdog' })),
+      () => withCronLock(QR_WATCHDOG_LOCK, WATCHDOG_INTERVAL_MS,
+        () => isActive() && resumeWhatsAppQrSessions({ source: 'watchdog' }), { failOpen: false }),
       'watchdog'
     ).catch(error => {
       logger.warn(`[WhatsApp QR] Watchdog de sesiones fallo: ${error.message}`)
@@ -76,6 +91,9 @@ export function startWhatsAppQrWatchdogCron() {
 }
 
 export function stopWhatsAppQrWatchdogCron() {
+  bootController?.abort()
+  bootController = null
+  deploymentListener.stop()
   if (bootTimeoutId) clearTimeout(bootTimeoutId)
   if (watchdogIntervalId) clearInterval(watchdogIntervalId)
   bootTimeoutId = null

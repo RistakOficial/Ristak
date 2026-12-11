@@ -5,10 +5,12 @@ import { getWhatsAppBusinessPhone, reconcileWhatsAppDefaultSender } from './what
 import { buildPhoneMatchCandidates, normalizePhoneDigits, normalizePhoneForStorage } from '../utils/phoneUtils.js'
 import { logger } from '../utils/logger.js'
 import { acquireDistributedLock, releaseDistributedLock, renewDistributedLock } from '../utils/distributedLock.js'
+import { isDeployShutdownStarted } from '../utils/deployDrainTracker.js'
 import { waitForWhatsAppQrDripSlot } from './whatsappQrDripService.js'
 import { downloadSafeOutboundMediaUrl } from './outboundMediaReferenceService.js'
 import { parseStoredUtcDateTime } from '../utils/dateUtils.js'
 import { recordIntegrationHealthTransition } from './integrationHealthReportsService.js'
+import { endChatLiveStreamsForDeploy } from './chatLiveEventsService.js'
 import { getUnavailableWhatsAppInboundsForQrRecovery, isUnavailableWhatsAppInbound } from './whatsappInboundRecoveryService.js'
 
 const QR_CONSENT_TEXT = 'Acepto que esta conexión usa WhatsApp Web por QR y no la API oficial de Meta. Entiendo que puede desconectarse, fallar o poner en riesgo el número. Ristak podrá usarla para mensajes configurados cuando QR sea el canal principal, o como respaldo si hay WhatsApp API conectada y yo activo ese respaldo.'
@@ -83,6 +85,9 @@ const DOCUMENT_MIME_BY_EXTENSION = {
 const WHATSAPP_VOICE_NOTE_MIME_TYPE = 'audio/ogg; codecs=opus'
 
 const liveSessions = new Map()
+const openingSessions = new Map()
+const yieldedSessions = new Map()
+const activeSends = new Map()
 const qrRecentMessageAcks = new Map()
 const qrInboundRecoveryRequests = new Map()
 const qrInboundHistoryRecoveryTimers = new Map()
@@ -1725,7 +1730,7 @@ function getSessionId(phoneNumberId) {
   return `qr_${phoneNumberId}`
 }
 
-function getSessionLeaseName(phoneNumberId) {
+export function getQrSessionLeaseName(phoneNumberId) {
   return `whatsapp-qr-session:${phoneNumberId}`
 }
 
@@ -1758,7 +1763,7 @@ async function getQrSessionLeaseSnapshot(phoneNumberId) {
     SELECT owner_id, locked_until
     FROM distributed_locks
     WHERE name = ?
-  `, [getSessionLeaseName(phoneNumberId)]).catch(() => null)
+  `, [getQrSessionLeaseName(phoneNumberId)]).catch(() => null)
 }
 
 async function waitForQrSessionLeaseRetry(phoneNumberId, startedAt) {
@@ -1782,6 +1787,12 @@ async function waitForQrSessionLeaseRetry(phoneNumberId, startedAt) {
   return true
 }
 
+function sessionBusyError() {
+  return Object.assign(new Error('Esta conexión QR ya está activa en otra instancia. El watchdog no abrirá otro socket para no desincronizar WhatsApp.'), {
+    code: 'whatsapp_qr_session_locked'
+  })
+}
+
 async function acquireQrSessionLease(phoneNumberId, { waitForRelease = false, reason = 'socket' } = {}) {
   const existingLease = liveSessions.get(phoneNumberId)?.lease
   if (existingLease && await renewQrSessionLease(existingLease)) {
@@ -1792,16 +1803,19 @@ async function acquireQrSessionLease(phoneNumberId, { waitForRelease = false, re
   let didLogWait = false
 
   while (true) {
-    const { acquired, lock } = await acquireDistributedLock(
-      getSessionLeaseName(phoneNumberId),
-      QR_SESSION_LEASE_TTL_MS
-    )
-    if (acquired) return lock
+    if (isDeployShutdownStarted()) throw sessionBusyError()
+    if ((yieldedSessions.get(phoneNumberId) || 0) <= Date.now()) {
+      yieldedSessions.delete(phoneNumberId)
+      const { acquired, lock } = await acquireDistributedLock(
+        getQrSessionLeaseName(phoneNumberId),
+        QR_SESSION_LEASE_TTL_MS,
+        { failOpen: false }
+      )
+      if (acquired) return lock
+    }
 
     if (!waitForRelease || !(await waitForQrSessionLeaseRetry(phoneNumberId, startedAt))) {
-      const error = new Error('Esta conexión QR ya está activa en otra instancia. El watchdog no abrirá otro socket para no desincronizar WhatsApp.')
-      error.code = 'whatsapp_qr_session_locked'
-      throw error
+      throw sessionBusyError()
     }
 
     if (!didLogWait) {
@@ -1820,11 +1834,12 @@ function startQrSessionLeaseHeartbeat(phoneNumberId, lease) {
 
     renewQrSessionLease(lease)
       .then((renewed) => {
-        if (renewed) return
+        if (renewed || liveSessions.get(phoneNumberId)?.lease !== lease) return
         logger.warn(`[WhatsApp QR] Se perdió el lease de sesión ${phoneNumberId}; cerrando socket local para no reemplazar otra instancia`)
         closeLiveSession(phoneNumberId, { releaseLease: false })
       })
       .catch((error) => {
+        if (liveSessions.get(phoneNumberId)?.lease !== lease) return
         logger.warn(`[WhatsApp QR] No se pudo renovar lease ${phoneNumberId}: ${error.message}`)
         closeLiveSession(phoneNumberId, { releaseLease: false })
       })
@@ -1898,6 +1913,9 @@ export function resetWhatsAppQrServiceForTest() {
     closeLiveSession(phoneNumberId)
   }
   baileysRuntime = null
+  openingSessions.clear()
+  yieldedSessions.clear()
+  activeSends.clear()
   reconnectDelayOverrideForTest = null
   inboundRecoveryDelayOverrideForTest = null
   recoveredWhatsAppWebVersion = null
@@ -1946,6 +1964,7 @@ export async function shutdownWhatsAppQrService({ reason = 'shutdown' } = {}) {
   const released = results.filter(result => result.status === 'fulfilled' && result.value).length
 
   if (sessions.length) {
+    endChatLiveStreamsForDeploy()
     logger.info(`[WhatsApp QR] ${reason}: ${sessions.length} sesión(es) QR cerradas, ${released} lease(s) liberado(s)`)
   }
 
@@ -2665,6 +2684,7 @@ function closeLiveSession(phoneNumberId, { releaseLease = true } = {}) {
     live.sock.ev?.removeAllListeners?.('creds.update')
     live.sock.ev?.removeAllListeners?.('messaging-history.set')
     live.sock.ev?.removeAllListeners?.('messaging-history.status')
+    live.sock.ev?.removeAllListeners?.('messages.upsert')
     live.sock.ev?.removeAllListeners?.('messages.update')
     live.sock.ev?.removeAllListeners?.('messages.reaction')
     live.sock.ev?.removeAllListeners?.('message-receipt.update')
@@ -2675,12 +2695,46 @@ function closeLiveSession(phoneNumberId, { releaseLease = true } = {}) {
   }
 }
 
-async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, openDeferred = null, waitForLease = false, leaseReason = 'socket', freshPairing = false } = {}) {
-  const existing = await getSessionRow(phone.id)
-  if (requireConsent && Number(existing?.consent_accepted || 0) !== 1) {
-    throw new Error('Primero acepta el riesgo de usar conexión por QR para este número')
-  }
+// Sólo la instancia propietaria cede una sesión ya abierta. No se hace logout,
+// no se borra auth y el proceso entrante aún debe ganar el lease en la base.
+export async function yieldIdleWhatsAppQrSession(phoneNumberId) {
+  const live = liveSessions.get(phoneNumberId)
+  if (!live?.connected || !live.lease || !live.canYield?.() || openingSessions.has(phoneNumberId) ||
+      activeSends.has(phoneNumberId) || activeSends.has('*') || isDeployShutdownStarted()) return false
 
+  yieldedSessions.set(phoneNumberId, Date.now() + 10_000)
+  closeLiveSession(phoneNumberId, { releaseLease: false })
+  const released = await releaseQrSessionLease(live.lease)
+  if (released) endChatLiveStreamsForDeploy()
+  return released
+}
+
+// El lease distingue procesos. Dentro del mismo proceso el arranque, los
+// envíos y la carga de avatares deben compartir la misma apertura por línea.
+async function openSocket(phone, options = {}) {
+  const opening = openingSessions.get(phone.id)
+  if (opening) {
+    if (opening.waitForLease && !options.waitForLease) throw sessionBusyError()
+    try {
+      return await opening.promise
+    } catch (error) {
+      if (!options.waitForLease || opening.waitForLease || error.code !== 'whatsapp_qr_session_locked') throw error
+      return openSocket(phone, options)
+    }
+  }
+  const live = liveSessions.get(phone.id)
+  if (live?.openPromise && !options.openDeferred) return { sock: live.sock, openPromise: live.openPromise }
+
+  const promise = createQrSocket(phone, options)
+  openingSessions.set(phone.id, { promise, waitForLease: options.waitForLease })
+  try {
+    return await promise
+  } finally {
+    if (openingSessions.get(phone.id)?.promise === promise) openingSessions.delete(phone.id)
+  }
+}
+
+async function createQrSocket(phone, { requireConsent = true, reconnectAttempt = 0, openDeferred = null, waitForLease = false, leaseReason = 'socket', freshPairing = false, resuming = false } = {}) {
   const baileys = await loadBaileys()
   const {
     makeWASocket,
@@ -2688,7 +2742,29 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
     Browsers,
     makeCacheableSignalKeyStore
   } = baileys
-  const { state, saveCreds } = await useQrDbAuthState(phone.id, baileys)
+  const lease = await acquireQrSessionLease(phone.id, { waitForRelease: waitForLease, reason: leaseReason })
+  let auth
+  let existing
+  try {
+    // El anterior dueño pudo actualizar las claves o el usuario pudo
+    // desconectar el número durante la espera. Se relee todo tras ganar.
+    existing = await getSessionRow(phone.id)
+    if (requireConsent && Number(existing?.consent_accepted || 0) !== 1) {
+      throw new Error('Primero acepta el riesgo de usar conexión por QR para este número')
+    }
+    if (waitForLease || resuming) {
+      const current = await getPhoneRow(phone.id)
+      if (Number(current.qr_send_enabled) !== 1 || !(await hasSavedAuthState(phone.id))) {
+        throw new Error('La conexión por QR ya no está activa')
+      }
+    }
+    auth = await useQrDbAuthState(phone.id, baileys)
+    if (isDeployShutdownStarted()) throw sessionBusyError()
+  } catch (error) {
+    if (liveSessions.get(phone.id)?.lease !== lease) await releaseQrSessionLease(lease)
+    throw error
+  }
+  const { state, saveCreds } = auth
   // Algunas sesiones antiguas guardadas por versiones previas de Baileys no
   // incluyen `creds.registered`, aunque sí tienen identidad y una conexión
   // previa comprobable. No debemos tratarlas como un QR nuevo y reintentarlas
@@ -2699,7 +2775,6 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
     existing?.connected_phone ||
     existing?.last_connected_at
   )
-  const lease = await acquireQrSessionLease(phone.id, { waitForRelease: waitForLease, reason: leaseReason })
   const configuredWebVersion = getConfiguredWhatsAppWebVersion()
   const socketWebVersion = configuredWebVersion || getBundledWhatsAppWebVersion(baileys)
 
@@ -2755,8 +2830,18 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
     throw error
   }
 
+  let pendingWork = 0
+  const trackWork = handler => async (...args) => {
+    pendingWork += 1
+    try {
+      return await handler(...args)
+    } finally {
+      pendingWork -= 1
+    }
+  }
   liveSessions.set(phone.id, {
     sock,
+    canYield: () => openSettled && pendingWork === 0,
     openPromise: deferred.promise,
     connected: false,
     reconnectTimer: null,
@@ -2775,12 +2860,12 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
     return pendingCredsSave
   }
 
-  sock.ev.on('creds.update', persistUpdatedCreds)
-  sock.ev.on('messaging-history.set', (history) => {
+  sock.ev.on('creds.update', trackWork(persistUpdatedCreds))
+  sock.ev.on('messaging-history.set', trackWork((history) => {
     return handleQrHistorySync(phone, history, sock).catch(error => {
       logger.warn(`[WhatsApp QR] No se pudo importar un bloque histórico ${phone.id}: ${error.message}`)
     })
-  })
+  }))
   sock.ev.on('messaging-history.status', (status = {}) => {
     logger.info(
       `[WhatsApp QR] Estado de historial ${phone.id}: ${cleanString(status.status) || 'desconocido'}` +
@@ -2807,12 +2892,12 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
       logger.warn(`[WhatsApp QR] No se pudo guardar label ${phone.id}: ${error.message}`)
     })
   })
-  sock.ev.on('messages.upsert', (upsert) => {
+  sock.ev.on('messages.upsert', trackWork((upsert) => {
     return handleQrIncomingMessages(phone, upsert, sock).catch(error => {
       logger.warn(`[WhatsApp QR] No se pudieron capturar mensajes de WhatsApp Web ${phone.id}: ${error.message}`)
     })
-  })
-  sock.ev.on('connection.update', async (update = {}) => {
+  }))
+  sock.ev.on('connection.update', trackWork(async (update = {}) => {
     const live = liveSessions.get(phone.id)
 
     if (update.qr) {
@@ -3131,7 +3216,7 @@ async function openSocket(phone, { requireConsent = true, reconnectAttempt = 0, 
         resumeReconnect
       })
     }
-  })
+  }))
 
   return {
     sock,
@@ -3595,7 +3680,25 @@ export async function prepareWhatsAppQrTextDelivery({ phoneNumberId, from } = {}
   }
 }
 
-export async function sendWhatsAppQrTextMessage({ phoneNumberId, from, to, text, externalId, replyToMessageId = '', replyToProviderMessageId = '', skipQrSendProtection = false } = {}) {
+// Incluye la resolución de destinatario, las pausas configuradas, la subida de
+// medios y la confirmación. Un envío sin id explícito elige la línea después.
+function trackQrSend(send) {
+  return async (options = {}) => {
+    const id = cleanString(options.phoneNumberId) || '*'
+    activeSends.set(id, (activeSends.get(id) || 0) + 1)
+    try {
+      return await send(options)
+    } finally {
+      const remaining = activeSends.get(id) - 1
+      if (remaining > 0) activeSends.set(id, remaining)
+      else activeSends.delete(id)
+    }
+  }
+}
+
+export const sendWhatsAppQrTextMessage = trackQrSend(sendQrText)
+
+async function sendQrText({ phoneNumberId, from, to, text, externalId, replyToMessageId = '', replyToProviderMessageId = '', skipQrSendProtection = false } = {}) {
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
   const body = cleanString(text)
   if (!toPhone) throw new Error('Falta el número destino')
@@ -3638,7 +3741,9 @@ export async function sendWhatsAppQrTextMessage({ phoneNumberId, from, to, text,
   }
 }
 
-export async function sendWhatsAppQrReactionMessage({ phoneNumberId, from, to, emoji, targetMessageId = '', targetProviderMessageId = '', externalId, skipQrSendProtection = false } = {}) {
+export const sendWhatsAppQrReactionMessage = trackQrSend(sendQrReaction)
+
+async function sendQrReaction({ phoneNumberId, from, to, emoji, targetMessageId = '', targetProviderMessageId = '', externalId, skipQrSendProtection = false } = {}) {
   const phone = await resolveQrPhone({ phoneNumberId, from })
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
   const reactionEmoji = cleanString(emoji)
@@ -3698,7 +3803,9 @@ export async function sendWhatsAppQrReactionMessage({ phoneNumberId, from, to, e
   }
 }
 
-export async function sendWhatsAppQrLocationMessage({ phoneNumberId, from, to, latitude, longitude, name, address, externalId, skipQrSendProtection = false } = {}) {
+export const sendWhatsAppQrLocationMessage = trackQrSend(sendQrLocation)
+
+async function sendQrLocation({ phoneNumberId, from, to, latitude, longitude, name, address, externalId, skipQrSendProtection = false } = {}) {
   const phone = await resolveQrPhone({ phoneNumberId, from })
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
   const location = normalizeQrLocation({ latitude, longitude, name, address })
@@ -3746,7 +3853,9 @@ export async function sendWhatsAppQrLocationMessage({ phoneNumberId, from, to, l
   }
 }
 
-export async function sendWhatsAppQrImageMessage({ phoneNumberId, from, to, imageDataUrl, imageUrl, caption, externalId, skipQrSendProtection = false } = {}) {
+export const sendWhatsAppQrImageMessage = trackQrSend(sendQrImage)
+
+async function sendQrImage({ phoneNumberId, from, to, imageDataUrl, imageUrl, caption, externalId, skipQrSendProtection = false } = {}) {
   const phone = await resolveQrPhone({ phoneNumberId, from })
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
   const cleanCaption = cleanString(caption).slice(0, 1024)
@@ -3799,7 +3908,9 @@ export async function sendWhatsAppQrImageMessage({ phoneNumberId, from, to, imag
   }
 }
 
-export async function sendWhatsAppQrVideoMessage({ phoneNumberId, from, to, videoDataUrl, videoUrl, caption, mimeType, externalId, skipQrSendProtection = false } = {}) {
+export const sendWhatsAppQrVideoMessage = trackQrSend(sendQrVideo)
+
+async function sendQrVideo({ phoneNumberId, from, to, videoDataUrl, videoUrl, caption, mimeType, externalId, skipQrSendProtection = false } = {}) {
   const phone = await resolveQrPhone({ phoneNumberId, from })
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
   const cleanCaption = cleanString(caption).slice(0, 1024)
@@ -3855,7 +3966,9 @@ export async function sendWhatsAppQrVideoMessage({ phoneNumberId, from, to, vide
   }
 }
 
-export async function sendWhatsAppQrAudioMessage({ phoneNumberId, from, to, audioDataUrl, audioUrl, audioPublicUrl, externalId, durationMs, voice = true, skipQrSendProtection = false } = {}) {
+export const sendWhatsAppQrAudioMessage = trackQrSend(sendQrAudio)
+
+async function sendQrAudio({ phoneNumberId, from, to, audioDataUrl, audioUrl, audioPublicUrl, externalId, durationMs, voice = true, skipQrSendProtection = false } = {}) {
   const phone = await resolveQrPhone({ phoneNumberId, from })
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
 
@@ -3940,7 +4053,9 @@ export async function sendWhatsAppQrAudioMessage({ phoneNumberId, from, to, audi
   }
 }
 
-export async function sendWhatsAppQrDocumentMessage({ phoneNumberId, from, to, documentDataUrl, documentUrl, caption, filename, mimeType, externalId, skipQrSendProtection = false } = {}) {
+export const sendWhatsAppQrDocumentMessage = trackQrSend(sendQrDocument)
+
+async function sendQrDocument({ phoneNumberId, from, to, documentDataUrl, documentUrl, caption, filename, mimeType, externalId, skipQrSendProtection = false } = {}) {
   const phone = await resolveQrPhone({ phoneNumberId, from })
   const toPhone = normalizePhoneForStorage(to) || cleanString(to)
   const cleanCaption = cleanString(caption).slice(0, 1024)
@@ -4018,7 +4133,7 @@ const QR_RESUMABLE_STATUSES = new Set(['connected', 'reconnecting', 'restarting'
  * WhatsApp desvincula el dispositivo) y periodicamente como watchdog para
  * revivir sesiones que agotaron sus reintentos de reconexion.
  */
-export async function resumeWhatsAppQrSessions({ source = 'watchdog' } = {}) {
+export async function resumeWhatsAppQrSessions({ source = 'watchdog', phoneNumberIds, onBlocked } = {}) {
   if (process.env.WHATSAPP_QR_AUTO_RESUME === '0') {
     return { resumed: 0, disabled: true }
   }
@@ -4034,6 +4149,8 @@ export async function resumeWhatsAppQrSessions({ source = 'watchdog' } = {}) {
   let resumed = 0
   for (const row of rows) {
     const phoneNumberId = row.phone_number_id
+    if (phoneNumberIds && !phoneNumberIds.has(phoneNumberId)) continue
+    if (isDeployShutdownStarted()) break
     const status = cleanString(row.status).toLowerCase()
     const resumable = QR_RESUMABLE_STATUSES.has(status) || status.startsWith('disconnected_')
     if (!resumable) continue
@@ -4047,12 +4164,16 @@ export async function resumeWhatsAppQrSessions({ source = 'watchdog' } = {}) {
     try {
       const phone = await getPhoneRow(phoneNumberId)
       logger.info(`[WhatsApp QR] (${source}) Reabriendo sesión ${phoneNumberId} (estado previo: ${status})`)
-      const { openPromise } = await openSocket(phone, { requireConsent: false })
+      const { openPromise } = await openSocket(phone, { resuming: true })
       openPromise.catch(error => {
         logger.warn(`[WhatsApp QR] (${source}) Reapertura pendiente/fallida ${phoneNumberId}: ${error.message}`)
       })
       resumed += 1
     } catch (error) {
+      if (error.code === 'whatsapp_qr_session_locked' && onBlocked) {
+        onBlocked(phoneNumberId)
+        continue
+      }
       logger.warn(`[WhatsApp QR] (${source}) No se pudo reabrir ${phoneNumberId}: ${error.message}`)
     }
   }

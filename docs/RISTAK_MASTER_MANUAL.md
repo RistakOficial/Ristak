@@ -4662,6 +4662,14 @@ deploy o reinicio, los envios manuales y los fallback deben esperar y reintentar
 la apertura del socket en silencio. Ese lock no debe exponerse como globo rojo
 ni como toast de "no se envio" mientras el QR pueda recuperar el control y
 confirmar el mensaje.
+Al actualizar Ristak, el servidor nuevo busca las líneas QR activas. Si el
+anterior todavía las atiende, le pide que las ceda en cuanto termine de procesar
+los mensajes en curso. El nuevo revisa cada segundo durante un máximo de 150
+segundos si ya puede retomar esas líneas. Así puede volver a recibir sin que el
+usuario tenga que enviar algo o abrir el chat. Se respetan las desconexiones
+manuales y las pausas de envío configuradas. La reconexión a WhatsApp puede
+añadir unos segundos. El relevo anticipado requiere que ambos servidores
+incluyan esta función.
 Durante `SIGTERM`/deploy drain, el proceso viejo debe cerrar sus sockets QR y
 liberar el lease de sesion antes de quedarse drenando requests; no debe seguir
 renovando el candado mientras la instancia nueva ya esta live.

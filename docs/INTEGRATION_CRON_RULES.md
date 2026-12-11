@@ -23,6 +23,11 @@ Esto aplica a integraciones tipo:
 - Cualquier app futura que haga polling, sync, watchdog, reintento o cobro
   periódico contra un proveedor externo.
 
+El relevo de WhatsApp QR forma parte de `whatsapp-qr-watchdog`. Su escucha de
+PostgreSQL se cierra al detener la integración. Sólo si el arranque encuentra
+líneas ocupadas se revisa su disponibilidad cada segundo, hasta 150 segundos.
+Ver [relevo de conexiones QR](integrations/WHATSAPP_PROVIDER_ARCHITECTURE.md#relevo-de-conexiones-qr-durante-una-actualización).
+
 ## Qué Cuenta Como Cron De Sistema
 
 Un cron puede quedar siempre activo sólo si no depende de que un proveedor

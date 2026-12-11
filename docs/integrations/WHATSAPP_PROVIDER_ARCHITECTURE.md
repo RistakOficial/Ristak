@@ -772,6 +772,39 @@ mensaje. La subida usa el WAMID y el número conectado como clave idempotente; e
 historial y los reintentos ven la misma URL estable de Bunny en vez de duplicar
 el archivo o depender de la sesión de WhatsApp Web.
 
+### Relevo de conexiones QR durante una actualización
+
+El watchdog de QR intenta reabrir las sesiones al arrancar. Si encuentra una
+línea ocupada, `whatsappQrDeployment.js` revisa sólo las pendientes en una consulta
+por segundo durante un máximo de 150 segundos. El proceso que dirige el arranque
+renueva su propio lease y comprueba el plan antes de solicitar un relevo o
+reanudar. Las demás líneas se abren sin esperar a la ocupada. Al apagar la
+integración o iniciar el cierre del servicio se cancela la espera.
+
+En PostgreSQL, el watchdog usa un cliente dedicado de `LISTEN` para todas las
+líneas de la instalación mientras está activo. El aviso `ristak_whatsapp_qr_deploy`
+identifica los dos procesos, la versión y el id interno de línea. Sólo se acepta
+si la versión solicitante es posterior según `APP_VERSION`, ambos leases están
+vigentes y la línea sigue autorizada. La instancia anterior conserva la conexión
+mientras procesa envíos, entradas, historial o cambios de credenciales. Cuando
+queda libre, cierra el socket sin logout, libera su propio lease y deja diez
+segundos de prioridad al relevo. Si falta el aviso, la versión no es posterior
+o el proceso anterior no implementa este protocolo, se espera la liberación
+normal o el vencimiento del lease. Sigue vigente la revisión cada cuatro minutos.
+
+Una apertura en curso se comparte por línea dentro del proceso. Entre procesos
+siempre se requiere la adquisición atómica del lease de sesión. Ante un error de
+base de datos se omite la apertura. El nuevo propietario relee el estado y las
+credenciales guardadas después de adquirirlo. El relevo no reenvía mensajes
+ni introduce secretos o ajustes de despliegue adicionales.
+
+Al ceder el QR o cerrar el proceso con sesiones activas, el servidor anterior
+termina sus conexiones de eventos del chat. Escritorio y móvil web reconectan
+el stream y actualizan la bandeja y el hilo abierto. De otro modo, los latidos
+del proceso anterior podrían ocultar que los avisos ya salen del nuevo.
+
+### Reconexión y emparejamiento manual
+
 El botón manual de conexión también es la autoridad sobre el backoff de pairing.
 Si existe un timer de reconexión sin socket activo, el clic conserva el lease, el
 deferred y la condición de emparejamiento fresco del intento anterior, cancela la

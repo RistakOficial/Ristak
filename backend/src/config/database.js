@@ -688,6 +688,9 @@ if (usePostgres) {
   }
 
   db = {
+    // LISTEN es estado de sesión. El consumidor debe cerrar este cliente propio
+    // al dejar de escuchar, sin reservar ni contaminar conexiones del pool.
+    createNotificationClient: () => new pg.default.Client({ ...postgresPoolConfig, query_timeout: 5000 }),
     run: async (sql, params = [], options = {}) => {
       const activeTransaction = databaseTransactionContext.getStore()
       if (activeTransaction) return activeTransaction.run(sql, params, options)

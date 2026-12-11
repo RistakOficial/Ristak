@@ -14,6 +14,7 @@ import {
   sendWhatsAppQrVideoMessage,
   sendWhatsAppQrTextMessage,
   prepareWhatsAppQrTextDelivery,
+  yieldIdleWhatsAppQrSession,
   setBaileysRuntimeForTest
 } from '../src/services/whatsappQrService.js'
 import {
@@ -435,6 +436,32 @@ test('WhatsApp QR omite pausas automáticas para mensajes de chat manual', async
 
     assert.equal(sentMessages.length, 2)
     assert.deepEqual(sleeps, [])
+  })
+})
+
+test('dos envíos y el relevo comparten un solo socket y no cortan envíos en curso', async () => {
+  await withQrFixture(async ({ phoneNumberId }) => {
+    const sentMessages = []
+    const runtime = createFakeBaileysRuntime(sentMessages)
+    const open = runtime.makeWASocket
+    let opened = 0
+    runtime.makeWASocket = (...args) => {
+      opened++
+      const socket = open(...args)
+      const send = socket.sendMessage
+      socket.sendMessage = async (...params) => {
+        assert.equal(await yieldIdleWhatsAppQrSession(phoneNumberId), false)
+        return send(...params)
+      }
+      return socket
+    }
+    setBaileysRuntimeForTest(runtime)
+    await Promise.all(['Uno', 'Dos'].map(text => sendWhatsAppQrTextMessage({
+      phoneNumberId, to: CONTACT_PHONE, text, skipQrSendProtection: true
+    })))
+    assert.equal(opened, 1)
+    assert.equal(sentMessages.length, 2)
+    assert.equal(await yieldIdleWhatsAppQrSession(phoneNumberId), true)
   })
 })
 
