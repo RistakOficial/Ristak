@@ -272,10 +272,19 @@ final class RistakUITests: XCTestCase {
         let app = openRealCachedThread(withUpdates: true, atBoundary: true)
         assertLatestMessageBesideComposer(in: app, number: 16)
         let history = app.scrollViews["ristak-conversation-history"].firstMatch
-        history.swipeDown(velocity: .fast)
         let first = app.staticTexts["Mensaje de prueba 1"].firstMatch
-        XCTAssertTrue(first.waitForExistence(timeout: 5))
-        XCTAssertTrue(first.isHittable)
+        // La distancia de un flick depende de la velocidad del simulador.
+        // Preparar el borde con arrastres sin inercia. La entrega y la
+        // medición posterior ocurren una sola vez y sin corregir el gesto.
+        let from = history.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.28))
+        let to = history.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.86))
+        for _ in 0..<5 {
+            if first.exists && first.isHittable { break }
+            from.press(forDuration: 0.1, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.35)
+        }
+        guard first.exists && first.isHittable else {
+            return XCTFail("El gesto no alcanzó el primer mensaje antes de entregar el historial.")
+        }
         let reading = app.staticTexts["Mensaje de prueba 3"].firstMatch
         XCTAssertTrue(reading.isHittable)
         let original = reading.frame
