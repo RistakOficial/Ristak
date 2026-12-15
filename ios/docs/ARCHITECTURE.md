@@ -158,6 +158,8 @@ hasta que el usuario vuelva al final. La vista mantiene la posición por
 identidad de las filas. El historial tiene una fila por mensaje, evento o
 separador de día. Al salir el separador por arriba, la fecha flota en una
 capa independiente para que su altura no se sume otra vez al insertar filas.
+La referencia de lectura es la fila central. El primer separador de día puede
+quedar mucho más arriba después de completar ese día con mensajes anteriores.
 El modelo sólo pide bajar al enviar un mensaje propio.
 Insertar una página nunca ordena volver al primer mensaje que existía al
 pedirla. La flecha y las citas usan la misma posición de scroll para que un

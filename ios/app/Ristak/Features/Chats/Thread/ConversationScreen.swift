@@ -266,7 +266,9 @@ struct ConversationScreen: View {
             .contentMargins(.horizontal, 0, for: .scrollContent)
             .contentMargins(.bottom, 0, for: .scrollContent)
             .background { ChatWallpaperBackground() }
-            .scrollPosition($threadPosition)
+            // Cerca del inicio, la primera fecha puede cambiar de lugar al
+            // completar ese día. Conservar la fila central evita seguirla.
+            .scrollPosition($threadPosition, anchor: .center)
             .modifier(FloatingConversationDay(index: viewModel.dayIndex))
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // SwiftUI conserva el borde al medir burbujas o cambiar el viewport

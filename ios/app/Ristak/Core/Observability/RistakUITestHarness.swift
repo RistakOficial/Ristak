@@ -63,7 +63,8 @@ struct RistakConversationScrollUITestHarnessView: View {
             let cache = RistakSnapshotCache.shared
             cache.configure(namespace: "uitest-thread-scroll")
             guard let permit = ChatThreadSnapshotCache.beginWrite(contactID: contactID) else { return }
-            let messages = (1...100).map { Self.message($0, contactID: contactID) }
+            let count = ProcessInfo.processInfo.arguments.contains("-ristak-thread-boundary") ? 16 : 100
+            let messages = (1...count).map { Self.message($0, contactID: contactID) }
             hasSnapshot = await ChatThreadSnapshotCache.savePrepared(
                 messages, contactID: contactID, flushToDisk: false, using: permit
             )

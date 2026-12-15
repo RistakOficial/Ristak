@@ -181,7 +181,7 @@ final class RistakUITests: XCTestCase {
         add(screenshot)
     }
 
-    private func openRealCachedThread(withUpdates: Bool = false) -> XCUIApplication {
+    private func openRealCachedThread(withUpdates: Bool = false, atBoundary: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = [
             "-ristak-ui-testing",
@@ -189,6 +189,7 @@ final class RistakUITests: XCTestCase {
             "-AppleLocale", "es_MX"
         ]
         if withUpdates { app.launchArguments.append("-ristak-thread-updates") }
+        if atBoundary { app.launchArguments.append("-ristak-thread-boundary") }
         app.launchEnvironment = [
             "RISTAK_UI_TEST_MODE": "conversation-scroll",
             "RISTAK_NETWORK_ACCESS": "disabled"
@@ -265,6 +266,25 @@ final class RistakUITests: XCTestCase {
         XCTAssertEqual(reading.frame.minX, original.minX, accuracy: 1)
         bottom.tap()
         assertLatestMessageBesideComposer(in: app, number: 102)
+    }
+
+    func testCompletingTheFirstDayPreservesReadingAtTheHistoryBoundary() {
+        let app = openRealCachedThread(withUpdates: true, atBoundary: true)
+        assertLatestMessageBesideComposer(in: app, number: 16)
+        let history = app.scrollViews["ristak-conversation-history"].firstMatch
+        history.swipeDown(velocity: .fast)
+        let first = app.staticTexts["Mensaje de prueba 1"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(first.isHittable)
+        let reading = app.staticTexts["Mensaje de prueba 3"].firstMatch
+        XCTAssertTrue(reading.isHittable)
+        let original = reading.frame
+        let older = app.buttons["deliver-history"]
+        older.tap()
+        XCTAssertTrue(older.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(reading.isHittable)
+        XCTAssertEqual(reading.frame.minY, original.minY, accuracy: 3)
+        XCTAssertEqual(reading.frame.minX, original.minX, accuracy: 1)
     }
 
     func testLastMessageStaysBesideComposerWhenKeyboardOpensAndCloses() {
