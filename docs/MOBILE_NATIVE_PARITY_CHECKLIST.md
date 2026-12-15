@@ -288,6 +288,15 @@ Si dudas si algo debe existir, vuelve al codigo original. No confies en memoria.
 
 ### 2. Conversacion
 
+- [x] Conservar el punto de lectura al cargar mensajes anteriores.
+  - En `/movil`, comprobar que al subir, bajar durante la descarga y recibir
+    mensajes por ambos extremos, la fila visible conserva su posición. Probar
+    también con el aviso de carga, el respaldo local y el cambio de contacto.
+    En iOS, verificar también el ancho al abrir y la posición al recibir una
+    página de cien mensajes, con el teclado abierto y al volver al final.
+    En Android la lista invertida ya conserva la fila visible de forma nativa
+    y cancela el ajuste inicial con el primer arrastre.
+
 - [x] Control manual de confirmacion de cita sobre el composer.
   - `/movil`, Android e iOS consumen `activeAppointmentConfirmation` del detalle
     canonico del contacto, muestran titulo, fecha/hora en la zona del negocio y
@@ -318,8 +327,7 @@ Si dudas si algo debe existir, vuelve al codigo original. No confies en memoria.
     La UI nativa ya agrupa por dia con zona horaria del negocio, pinta globos
     inbound/outbound, media imagen, tarjetas de archivo/ubicacion, contexto de
     comentario, receipts y errores. Falta correo desplegable completo, player
-    real de audio/video, documentos abribles y carga incremental de mensajes
-    anteriores.
+    real de audio/video y documentos abribles.
 - [ ] Composer completo: texto, adjuntos, camara, ubicacion, sugerencia IA,
   voice note, reply/reactions y teclado.
   - Avance: el composer nativo ya muestra boton de canal, `+`, texto multilinea,

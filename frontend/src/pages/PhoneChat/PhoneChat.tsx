@@ -243,6 +243,7 @@ import {
 import { ConversationReadQueue } from './conversationReadQueue'
 import { withRequestTimeout } from '@/services/requestTimeout'
 import { ConversationHistoryPaginationGate } from './conversationHistoryPaginationPolicy'
+import { ConversationReadingPosition } from './ConversationReadingPosition'
 import { filterApprovedWhatsAppApiTemplates, getWhatsAppApiProviderLabel, isWhatsAppPhoneApiAvailable, isWhatsAppTemplateCompatibleWithPhone, whatsappApiService, type ScheduledChatMessage, type WhatsAppApiPendingRestore, type WhatsAppApiPhoneNumber, type WhatsAppApiStatus, type WhatsAppApiTemplate } from '@/services/whatsappApiService'
 import type { Contact, ContactCustomField } from '@/types'
 import {
@@ -5613,7 +5614,6 @@ export const PhoneChat: React.FC = () => {
   const conversationActivityLoadedAtRef = useRef(0)
   const olderMessagesLoadingRef = useRef(false)
   const historyRequestRef = useRef<AbortController | null>(null)
-  const conversationHistoryPrependRef = useRef(false)
   const conversationHasOlderMessagesRef = useRef(false)
   const conversationHistoryExhaustedContactIdRef = useRef<string | null>(null)
   const conversationHistoryPaginationGateRef = useRef(new ConversationHistoryPaginationGate())
@@ -5623,11 +5623,9 @@ export const PhoneChat: React.FC = () => {
     active: false
   })
   const bottomScrollFrameRef = useRef<number | null>(null)
-  const bottomScrollTimeoutRefs = useRef<number[]>([])
   const previousMessagesScrollRef = useRef({
     activeContactId: null as string | null,
     conversationOpen: false,
-    messagesLoading: false,
     count: 0,
     lastMessageId: ''
   })
@@ -5894,8 +5892,6 @@ export const PhoneChat: React.FC = () => {
       window.cancelAnimationFrame(bottomScrollFrameRef.current)
       bottomScrollFrameRef.current = null
     }
-    bottomScrollTimeoutRefs.current.forEach((timeout) => window.clearTimeout(timeout))
-    bottomScrollTimeoutRefs.current = []
   }, [])
 
   const loadOlderConversationMessages = useCallback(async (contactId: string) => {
@@ -5909,16 +5905,10 @@ export const PhoneChat: React.FC = () => {
       return
     }
 
-    const pane = messagesPaneRef.current
-    const previousScrollHeight = pane?.scrollHeight || 0
-    const previousScrollTop = pane?.scrollTop || 0
-
     messagesPaneNearBottomRef.current = false
-    conversationHistoryPrependRef.current = true
     clearQueuedBottomScrolls()
     olderMessagesLoadingRef.current = true
     setOlderMessagesLoading(true)
-    let restoreScheduled = false
     const controller = new AbortController()
     historyRequestRef.current = controller
     const isCurrent = () => !controller.signal.aborted && activeContactIdRef.current === contactId
@@ -5952,36 +5942,12 @@ export const PhoneChat: React.FC = () => {
         const mergedMessages = mergeConversationMessagesWithCurrent(nextMessages, currentMessages)
         return areMessagesEquivalent(currentMessages, mergedMessages) ? currentMessages : mergedMessages
       })
-
-      restoreScheduled = true
-      window.requestAnimationFrame(() => {
-        const currentPane = messagesPaneRef.current
-        if (!isCurrent()) return
-        if (!currentPane || previousScrollHeight <= 0) {
-          conversationHistoryPrependRef.current = false
-          return
-        }
-        const restoreScrollTop = () => {
-          currentPane.scrollTop = Math.max(0, currentPane.scrollHeight - previousScrollHeight + previousScrollTop)
-          currentPane.scrollLeft = 0
-          messagesPaneNearBottomRef.current = false
-        }
-        restoreScrollTop()
-        window.requestAnimationFrame(() => {
-          if (!isCurrent()) return
-          restoreScrollTop()
-          conversationHistoryPrependRef.current = false
-        })
-      })
     } catch {
       // Conserva el cursor para que el siguiente gesto pueda volver a pedir la página.
     } finally {
       if (!isCurrent()) return
       olderMessagesLoadingRef.current = false
       setOlderMessagesLoading(false)
-      if (!restoreScheduled) {
-        conversationHistoryPrependRef.current = false
-      }
     }
   }, [clearQueuedBottomScrolls])
 
@@ -5996,13 +5962,12 @@ export const PhoneChat: React.FC = () => {
   const handleMessagesPaneScroll = useCallback((event: React.UIEvent<HTMLDivElement>) => {
     const target = event.currentTarget
     const bottomGap = target.scrollHeight - target.scrollTop - target.clientHeight
-    const atBottom = bottomGap < 96
+    // Tolera el redondeo del navegador. Leer una burbuja atrás ya cuenta como historial.
+    const atBottom = bottomGap <= 2
     // El lock inicial pega el hilo abajo al abrir, pero si el usuario sube
     // deliberadamente lo soltamos: su gesto manda sobre el anclaje automático,
     // así deja de "rebotar" al fondo mientras intenta leer historial.
-    if (conversationHistoryPaginationGateRef.current.hasPendingIntent
-      && !atBottom
-      && !conversationHistoryPrependRef.current) {
+    if (conversationHistoryPaginationGateRef.current.hasPendingIntent && !atBottom) {
       clearQueuedBottomScrolls()
       conversationInitialBottomLockRef.current = { contactId: null, active: false }
     }
@@ -6016,33 +5981,33 @@ export const PhoneChat: React.FC = () => {
     const touch = event.touches[0]
     conversationHistoryPaginationGateRef.current.touchDidStart(touch?.clientX, touch?.clientY)
   }, [])
-  const handleMessagesPaneTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
-    const touch = event.touches[0]
-    const didArmHistory = conversationHistoryPaginationGateRef.current.touchDidMove(touch?.clientX, touch?.clientY)
-    if (!didArmHistory) return
+  const beginReadingHistory = useCallback(() => {
     clearQueuedBottomScrolls()
     conversationInitialBottomLockRef.current = { contactId: null, active: false }
     messagesPaneNearBottomRef.current = false
+  }, [clearQueuedBottomScrolls])
+  const handleHistoryGesture = useCallback(() => {
     const pane = messagesPaneRef.current
-    if (pane) {
-      consumeConversationHistoryIntentAtBoundary(pane.scrollTop <= CHAT_CONVERSATION_TOP_LOAD_GAP_PX)
+    if (!pane || (pane.scrollHeight <= pane.clientHeight && !conversationHasOlderMessagesRef.current)) {
+      conversationHistoryPaginationGateRef.current.reset()
+      return
     }
-  }, [clearQueuedBottomScrolls, consumeConversationHistoryIntentAtBoundary])
+    beginReadingHistory()
+    consumeConversationHistoryIntentAtBoundary(pane.scrollTop <= CHAT_CONVERSATION_TOP_LOAD_GAP_PX)
+  }, [beginReadingHistory, consumeConversationHistoryIntentAtBoundary])
+  const handleMessagesPaneTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
+    const touch = event.touches[0]
+    if (conversationHistoryPaginationGateRef.current.touchDidMove(touch?.clientX, touch?.clientY)) {
+      handleHistoryGesture()
+    }
+  }, [handleHistoryGesture])
   const handleMessagesPaneTouchEnd = useCallback(() => {
     conversationHistoryPaginationGateRef.current.touchDidEnd()
   }, [])
   const handleMessagesPaneWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
-    if (!conversationHistoryPaginationGateRef.current.wheelDidMove(event.deltaY)) return
-    clearQueuedBottomScrolls()
-    conversationInitialBottomLockRef.current = { contactId: null, active: false }
-    messagesPaneNearBottomRef.current = false
-    const pane = messagesPaneRef.current
-    if (pane) {
-      consumeConversationHistoryIntentAtBoundary(pane.scrollTop <= CHAT_CONVERSATION_TOP_LOAD_GAP_PX)
-    }
-  }, [clearQueuedBottomScrolls, consumeConversationHistoryIntentAtBoundary])
+    if (conversationHistoryPaginationGateRef.current.wheelDidMove(event.deltaY)) handleHistoryGesture()
+  }, [handleHistoryGesture])
   const scrollMessagesPaneToBottom = useCallback(() => {
-    if (conversationHistoryPrependRef.current) return
     const pane = messagesPaneRef.current
     if (pane) {
       const nextScrollTop = Math.max(0, pane.scrollHeight - pane.clientHeight)
@@ -6056,41 +6021,18 @@ export const PhoneChat: React.FC = () => {
     }
     messagesPaneNearBottomRef.current = true
   }, [])
-  const queueMessagesPaneBottomScroll = useCallback((delay = 0) => {
-    if (conversationHistoryPrependRef.current) return
-    if (delay <= 0) {
-      if (bottomScrollFrameRef.current !== null) {
-        window.cancelAnimationFrame(bottomScrollFrameRef.current)
-      }
-      bottomScrollFrameRef.current = window.requestAnimationFrame(() => {
-        bottomScrollFrameRef.current = null
-        scrollMessagesPaneToBottom()
-      })
-      return
-    }
-
-    const timeout = window.setTimeout(() => {
-      bottomScrollTimeoutRefs.current = bottomScrollTimeoutRefs.current.filter((item) => item !== timeout)
-      scrollMessagesPaneToBottom()
-    }, delay)
-    bottomScrollTimeoutRefs.current.push(timeout)
+  const queueMessagesPaneBottomScroll = useCallback(() => {
+    if (bottomScrollFrameRef.current !== null) return
+    bottomScrollFrameRef.current = window.requestAnimationFrame(() => {
+      bottomScrollFrameRef.current = null
+      if (conversationOpenRef.current && messagesPaneNearBottomRef.current) scrollMessagesPaneToBottom()
+    })
   }, [scrollMessagesPaneToBottom])
   const runConversationOpenBottomScrollSequence = useCallback(() => {
     clearQueuedBottomScrolls()
     scrollMessagesPaneToBottom()
-    queueMessagesPaneBottomScroll(0)
+    queueMessagesPaneBottomScroll()
   }, [clearQueuedBottomScrolls, queueMessagesPaneBottomScroll, scrollMessagesPaneToBottom])
-  const finishConversationBottomLock = useCallback((contactId: string) => {
-    window.requestAnimationFrame(() => {
-      if (!isConversationBottomLockActive(contactId)) return
-      scrollMessagesPaneToBottom()
-      window.requestAnimationFrame(() => {
-        if (!isConversationBottomLockActive(contactId)) return
-        scrollMessagesPaneToBottom()
-        conversationInitialBottomLockRef.current = { contactId: null, active: false }
-      })
-    })
-  }, [isConversationBottomLockActive, scrollMessagesPaneToBottom])
   const activeContact = useMemo(
     () => chats.find((contact) => contact.id === activeContactId) || null,
     [activeContactId, chats]
@@ -6277,11 +6219,13 @@ export const PhoneChat: React.FC = () => {
       const target = messagesContentRef.current?.querySelector<HTMLElement>(
         `[data-chat-search-id="${escapeDataAttributeSelector(activeConversationSearchTargetId)}"]`
       )
-      target?.scrollIntoView({ block: 'center', behavior: 'auto' })
+      if (!target) return
+      beginReadingHistory()
+      target.scrollIntoView({ block: 'center', behavior: 'auto' })
     })
 
     return () => window.cancelAnimationFrame(frame)
-  }, [activeConversationSearchTargetId])
+  }, [activeConversationSearchTargetId, beginReadingHistory])
   const latestMessageKey = useMemo(() => {
     const lastMessage = messages[messages.length - 1]
     if (!lastMessage) return ''
@@ -8602,6 +8546,7 @@ export const PhoneChat: React.FC = () => {
     let cacheWasRevealed = false
     let cacheRevealTimer: number | null = null
     const revealCachedConversation = () => {
+      if (cacheWasRevealed) return true
       if (!shouldRevealMobileChatCacheFallback({
         freshResolved,
         hasCachedData: hasCachedConversation,
@@ -8684,12 +8629,29 @@ export const PhoneChat: React.FC = () => {
       conversationNeedsRecovery.current = false
       acceptFreshConversation()
       const receivedFullPage = journey.filter(isConversationJourneyMessage).length >= CHAT_CONVERSATION_MESSAGE_LIMIT
+      // Mientras llegaba la página reciente, el lector pudo avanzar más allá
+      // de la copia local. Conserva solo páginas anteriores que enlazan con ella.
+      let previousEvents = contactJourneyRef.current
+      if (recoveredOpening) {
+        const readingHistory = !messagesPaneNearBottomRef.current || olderMessagesLoadingRef.current
+        const boundary = readingHistory && receivedFullPage ? getOldestJourneyMessageCursor(journey) : null
+        const connected = boundary && previousEvents.some(event => event.cursorKey === boundary.beforeMessageCursor)
+        if (!connected) {
+          historyRequestRef.current?.abort()
+          olderMessagesLoadingRef.current = false
+          setOlderMessagesLoading(false)
+          conversationHistoryExhaustedContactIdRef.current = null
+        }
+        previousEvents = previousEvents.filter(event => isChatActivityEvent(event) || (
+          connected && event.cursorKey && compareLosslessTimestampCursorTuples(
+            event.cursorDate || event.date, event.cursorKey,
+            boundary.beforeMessageDate, boundary.beforeMessageCursor
+          ) < 0
+        ))
+      }
       conversationHasOlderMessagesRef.current = receivedFullPage &&
         conversationHistoryExhaustedContactIdRef.current !== contactId
-      const cachedActivityEvents = contactJourneyRef.current.filter(isChatActivityEvent)
-      const nextJourney = silentRefresh && !recoveredOpening
-        ? mergeJourneyEvents(contactJourneyRef.current, journey)
-        : mergeJourneyEvents(journey, cachedActivityEvents)
+      const nextJourney = mergeJourneyEvents(previousEvents, journey)
       contactJourneyRef.current = nextJourney
       setContactJourney((currentJourney) => (
         areJourneyEventsEquivalent(currentJourney, nextJourney) ? currentJourney : nextJourney
@@ -8782,10 +8744,12 @@ export const PhoneChat: React.FC = () => {
       if (isCurrentConversationLoad()) {
         if (!conversationNeedsRecovery.current || cacheWasRevealed) setMessagesLoading(false)
         setMessagesRefreshing(false)
-        if (!conversationNeedsRecovery.current) finishConversationBottomLock(contactId)
+        if (!conversationNeedsRecovery.current && isConversationBottomLockActive(contactId)) {
+          conversationInitialBottomLockRef.current = { contactId: null, active: false }
+        }
       }
     }
-  }, [finishConversationBottomLock, locationId, persistChatsRead, timezone]) // (MOB-007)
+  }, [isConversationBottomLockActive, locationId, persistChatsRead, timezone]) // (MOB-007)
 
   const loadConversation = useCallback((contactId: string, options: { showCacheRefresh?: boolean; useCache?: boolean; silent?: boolean } = {}) => (
     conversationReads.current.run(contactId, !options.silent, signal => readConversation(contactId, options, signal))
@@ -8872,7 +8836,7 @@ export const PhoneChat: React.FC = () => {
     })
     setMessagesLoading(false)
     setMessagesRefreshing(true)
-    if (messagesPaneNearBottomRef.current) queueMessagesPaneBottomScroll(0)
+    if (messagesPaneNearBottomRef.current) queueMessagesPaneBottomScroll()
   }, [applyRealtimePreviewToChatList, queueMessagesPaneBottomScroll])
 
   useEffect(() => {
@@ -9685,8 +9649,11 @@ export const PhoneChat: React.FC = () => {
 
       if (force) {
         window.clearTimeout(keyboardScrollTimeout)
+        const contactId = activeContactIdRef.current
+        if (!contactId || !messagesPaneNearBottomRef.current) return
         keyboardScrollTimeout = window.setTimeout(() => {
-          if (html.getAttribute('data-phone-chat-keyboard') === 'true') {
+          if (conversationOpenRef.current && activeContactIdRef.current === contactId &&
+              messagesPaneNearBottomRef.current && html.getAttribute('data-phone-chat-keyboard') === 'true') {
             scrollMessagesPaneToBottom()
           }
         }, 180)
@@ -9927,7 +9894,6 @@ export const PhoneChat: React.FC = () => {
   useEffect(() => {
     if (!conversationOpen) {
       clearQueuedBottomScrolls()
-      conversationHistoryPrependRef.current = false
     }
   }, [clearQueuedBottomScrolls, conversationOpen])
 
@@ -9950,7 +9916,6 @@ export const PhoneChat: React.FC = () => {
     return () => {
       conversationReads.current.cancel()
       historyRequestRef.current?.abort()
-      conversationHistoryPrependRef.current = false
     }
   }, [accessState, activeContact?.id, conversationOpen, loadConversation])
 
@@ -10195,13 +10160,7 @@ export const PhoneChat: React.FC = () => {
     if (!pane || !content || typeof ResizeObserver === 'undefined') return undefined
 
     const resizeObserver = new ResizeObserver(() => {
-      if (conversationHistoryPrependRef.current || olderMessagesLoadingRef.current) return
-      const shouldStickToBottom = conversationOpenRef.current && (
-        messagesPaneNearBottomRef.current ||
-        isConversationBottomLockActive(activeContactIdRef.current)
-      )
-
-      if (shouldStickToBottom) {
+      if (conversationOpenRef.current && messagesPaneNearBottomRef.current) {
         queueMessagesPaneBottomScroll()
       }
     })
@@ -10212,7 +10171,7 @@ export const PhoneChat: React.FC = () => {
     return () => {
       resizeObserver.disconnect()
     }
-  }, [conversationVisible, isConversationBottomLockActive, latestMessageKey, queueMessagesPaneBottomScroll])
+  }, [activeRailSection, conversationVisible, queueMessagesPaneBottomScroll])
 
   useLayoutEffect(() => {
     const previous = previousMessagesScrollRef.current
@@ -10222,44 +10181,29 @@ export const PhoneChat: React.FC = () => {
       !previous.conversationOpen ||
       previous.activeContactId !== activeContactId
     )
-    const finishedInitialLoad = previous.messagesLoading && !messagesLoading
-    const messageWasAppended = messages.length > previous.count && lastMessageId !== previous.lastMessageId
-    const userWasAlreadyAtBottom = messagesPaneNearBottomRef.current
-    const initialBottomLockActive = conversationOpen && isConversationBottomLockActive(activeContactId)
-    const shouldScrollToEnd = conversationOpen && (
-      openedConversation ||
-      finishedInitialLoad ||
-      initialBottomLockActive ||
-      (messageWasAppended && (userWasAlreadyAtBottom || (lastMessage && isRecentOptimisticMessage(lastMessage))))
-    )
+    const sendingMessage = messages.length > previous.count &&
+      lastMessageId !== previous.lastMessageId && lastMessage &&
+      isMessagePending(lastMessage) && isOptimisticMessage(lastMessage)
 
     previousMessagesScrollRef.current = {
       activeContactId,
       conversationOpen,
-      messagesLoading,
       count: messages.length,
       lastMessageId
     }
 
-    if (conversationHistoryPrependRef.current || !shouldScrollToEnd) return
-
-    if (openedConversation || finishedInitialLoad || initialBottomLockActive) {
+    // Terminar la carga inicial o la actualización de una copia local nunca
+    // recupera el control si el usuario ya empezó a leer mensajes anteriores.
+    if (conversationOpen && (openedConversation || messagesPaneNearBottomRef.current || sendingMessage)) {
       runConversationOpenBottomScrollSequence()
-      return
     }
-
-    scrollMessagesPaneToBottom()
-    queueMessagesPaneBottomScroll()
   }, [
     activeContactId,
     conversationOpen,
-    isConversationBottomLockActive,
     latestMessageKey,
     messages.length,
     messagesLoading,
-    queueMessagesPaneBottomScroll,
-    runConversationOpenBottomScrollSequence,
-    scrollMessagesPaneToBottom
+    runConversationOpenBottomScrollSequence
   ])
 
   useEffect(() => {
@@ -11505,7 +11449,7 @@ export const PhoneChat: React.FC = () => {
   const handleOpenAppointmentForm = (contact?: Contact | null) => {
     if (requestSheetToggleClose('appointment', contact?.id || activeContactId)) return
 
-    if (contact?.id) {
+    if (contact?.id && (!conversationOpen || contact.id !== activeContactId)) {
       startConversationBottomLock(contact.id)
       runConversationOpenBottomScrollSequence()
       setActiveContactId(contact.id)
@@ -23375,7 +23319,16 @@ export const PhoneChat: React.FC = () => {
                 </div>
               )}
               <div ref={messagesContentRef} className={styles.messagesContent} data-phone-elastic-target="true">
-                {renderMessages()}
+                <ConversationReadingPosition
+                  paneRef={messagesPaneRef}
+                  followingLatestRef={messagesPaneNearBottomRef}
+                  contactId={activeContactId}
+                  groups={conversationMessageGroups}
+                  loadingHistory={olderMessagesLoading}
+                  cacheStatus={messagesUsingCachedData ? (messagesRefreshing ? 'refreshing' : 'saved') : null}
+                >
+                  {renderMessages()}
+                </ConversationReadingPosition>
               </div>
             </div>
 

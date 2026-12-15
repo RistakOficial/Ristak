@@ -30,12 +30,19 @@ export class ConversationHistoryPaginationGate {
 
     const verticalDistance = current.y - this.touchStart.y
     const horizontalDistance = Math.abs(current.x - this.touchStart.x)
-    if (verticalDistance < MINIMUM_VERTICAL_DRAG_PX || verticalDistance <= horizontalDistance) {
+    if (Math.abs(verticalDistance) < MINIMUM_VERTICAL_DRAG_PX || Math.abs(verticalDistance) <= horizontalDistance) {
       return false
     }
 
+    // Medir desde el último tramo permite detectar un cambio de sentido
+    // sin levantar el dedo. Consumir la página termina el gesto completo.
+    this.touchStart = current
+    if (verticalDistance < 0) {
+      this.pendingUserGesture = false
+      return false
+    }
+    if (this.pendingUserGesture) return false
     this.pendingUserGesture = true
-    this.touchStart = null
     return true
   }
 
@@ -44,14 +51,14 @@ export class ConversationHistoryPaginationGate {
   }
 
   wheelDidMove(deltaY: number) {
-    if (!Number.isFinite(deltaY) || deltaY > -1) return false
-    this.pendingUserGesture = true
-    return true
+    if (!Number.isFinite(deltaY) || Math.abs(deltaY) < 1) return false
+    this.pendingUserGesture = deltaY < 0
+    return this.pendingUserGesture
   }
 
   consumeIfAtBoundary(isAtBoundary: boolean) {
     if (!isAtBoundary || !this.pendingUserGesture) return false
-    this.pendingUserGesture = false
+    this.reset()
     return true
   }
 

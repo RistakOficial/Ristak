@@ -179,6 +179,18 @@ táctil o de rueda hacia el historial, y consume ese permiso una sola vez. En
 el historial por pagina. Ningun cliente debe armar historial solo porque ya
 establecio el ancla inferior.
 
+En `/movil`, al cargar mensajes anteriores, mostrar o quitar el aviso de carga
+o actualizar la copia guardada, se conserva la primera fila visible que siga
+presente. La referencia se toma justo antes de actualizar la pantalla. Así, si
+el usuario se desplazó durante la descarga, conserva el lugar que acaba de
+elegir. Si la página reciente coincide con parte del historial que está leyendo,
+se mantienen los mensajes anteriores a su primer registro. Si el usuario ya
+subió a leer o buscó un mensaje, puede abrir el teclado o agendar una cita
+desde ese hilo sin que lo mande al fondo. Cambiar de dirección cancela el
+gesto pendiente de carga. Al volver al último mensaje o enviar uno se reanuda el
+seguimiento. Android ya compensa con la lista invertida y
+`maintainVisibleContentPosition`.
+
 En la web móvil (`/movil`), el hilo abierto pide los mensajes al recibir un
 aviso de ese contacto, aunque la lista siga cargando. La bandeja agrupa los
 avisos durante 80 ms desde el primero. Si ya había una consulta en marcha,
