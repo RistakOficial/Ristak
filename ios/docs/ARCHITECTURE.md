@@ -160,8 +160,10 @@ separador de día. Al salir el separador por arriba, la fecha flota en una
 capa independiente para que su altura no se sume otra vez al insertar filas.
 El modelo sólo pide bajar al enviar un mensaje propio.
 Insertar una página nunca ordena volver al primer mensaje que existía al
-pedirla. El indicador queda fuera de las filas y el ancho de la conversación
-depende de su columna, incluso cuando cambia el tipo de adjunto visible.
+pedirla. La flecha y las citas usan la misma posición de scroll para que un
+salto a una cita reemplace la orden anterior de ir al final. El indicador queda
+fuera de las filas. La columna se mide antes del scroll, de modo que el ancho
+incluye los márgenes internos y nunca depende del adjunto visible.
 
 Cada gesto hacia el inicio permite una página con mensajes nuevos para el
 historial. Si sólo llegaron duplicados o reacciones absorbidas, se puede seguir

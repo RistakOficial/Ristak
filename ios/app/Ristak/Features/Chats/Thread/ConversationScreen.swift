@@ -240,7 +240,7 @@ struct ConversationScreen: View {
     }
 
     private var messageHistory: some View {
-        ScrollViewReader { proxy in
+        GeometryReader { column in
             ScrollView {
                 // Un destino por fila. Al insertar mensajes, las cabeceras de
                 // Section fijadas también se contaban en el ajuste de posición.
@@ -258,9 +258,9 @@ struct ConversationScreen: View {
                 }
                 .scrollTargetLayout()
                 .padding(.horizontal, RistakTheme.Spacing.sm)
-                // Una fila corta o un adjunto que se materializa al desplazar
-                // no puede redefinir el ancho del resto de la conversación.
-                .containerRelativeFrame(.horizontal, alignment: .leading)
+                // Medir fuera del scroll evita que sus propias filas y márgenes
+                // vuelvan a cambiar el ancho al materializarse un adjunto.
+                .frame(width: column.size.width, alignment: .leading)
             }
             .accessibilityIdentifier("ristak-conversation-history")
             .contentMargins(.horizontal, 0, for: .scrollContent)
@@ -360,7 +360,7 @@ struct ConversationScreen: View {
                 guard let targetID else { return }
                 prepareForJump(followLatest: false)
                 withAnimation(.snappy(duration: 0.3)) {
-                    proxy.scrollTo(targetID, anchor: .center)
+                    threadPosition.scrollTo(id: targetID, anchor: .center)
                 }
                 quoteScrollTargetID = nil
             }
