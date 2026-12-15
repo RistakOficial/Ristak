@@ -111,6 +111,12 @@ Cliente (RN, App.tsx:18860–18888; `/movil` PhoneChat.tsx:5706–5780):
    `scrollTop` manualmente). Loader: spinner pequeño como header de la lista
    (RN `olderMessagesLoader`); `/movil` muestra pill "Cargando mensajes anteriores".
 
+En iOS la página usa el cursor compuesto del primer evento crudo y la
+identidad de las burbujas para comprobar si hubo avance. El gesto hacia
+mensajes anteriores se consume una sola vez, incluso si cambia de dirección.
+El indicador de carga se superpone. Al insertar las filas, SwiftUI mantiene
+el lugar actual de lectura sin ejecutar un salto a una burbuja anterior.
+
 ### 1.4 Polling / refresco en vivo
 
 - RN (App.tsx:18901–18915): `setInterval` cada **7000 ms** (`CONVERSATION_REFRESH_INTERVAL_MS = 7000`)

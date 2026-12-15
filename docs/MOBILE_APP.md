@@ -1918,7 +1918,10 @@ compositor o el teclado mientras se siguen los últimos mensajes. Al subir a
 leer, el gesto toma el control de la posición y volver al final vuelve a activar
 el seguimiento. Solo un gesto hacia el historial habilita la carga de mensajes
 anteriores. Se pide una página a la vez y se respeta la posición que el usuario
-eligió mientras esperaba.
+eligió mientras esperaba. La lista de iOS toma el ancho de su columna desde el
+primer momento y superpone el indicador de carga. Una respuesta de historial
+no puede desplazar la lectura a la primera burbuja ni reemplazar el respaldo
+de mensajes recientes.
 
 Al abrir un chat desde una notificación en iPhone, la conversación también se
 carga si la cuenta termina de identificarse después del toque. Una página vacía
@@ -1932,7 +1935,9 @@ inicial. El primer arrastre entrega el control al usuario.
 La prueba manual de GitHub Actions `iPhone regression tests` ejecuta las
 pruebas unitarias y abre la bandeja y una conversación real en un simulador de
 iPhone. Comprueba el anclaje al abrir y reabrir, el teclado al final y en el
-historial, el retorno con la flecha y la geometría de adjuntos. Se puede
+historial, el retorno con la flecha y la geometría de adjuntos. También comprueba
+la posición del mismo texto cuando se invierte el gesto y llegan cien mensajes
+anteriores y un mensaje nuevo. Se puede
 ejecutar sin credenciales de una cuenta o de las tiendas.
 
 Las fotos, videos, documentos, archivos y enlaces tocados desde el hilo o desde

@@ -2,6 +2,76 @@ import XCTest
 @testable import Ristak
 
 final class ConversationHistoryPagingTests: XCTestCase {
+    @MainActor
+    func testShiftedFreshPageKeepsOnlyTheCachedPrefixOutsideItsWindow() async throws {
+        let cache = RistakSnapshotCache.shared
+        cache.reset()
+        defer { cache.reset() }
+        cache.configure(namespace: "test-shifted-window")
+        let permit = try XCTUnwrap(ChatThreadSnapshotCache.beginWrite(contactID: "history"))
+        let messages = (0...3).map { index in
+            ChatMessage(id: "m\(index)", contactId: "history", date: "2026-11-30T19:00:0\(index)Z",
+                        direction: .inbound, text: "Fila \(index)", channel: "whatsapp")
+        }
+        let saved = await ChatThreadSnapshotCache.savePrepared(
+            Array(messages.prefix(3)), contactID: "history", flushToDisk: false, using: permit
+        )
+        XCTAssertTrue(saved)
+        let thread = ConversationViewModel(contactID: "history", seedContact: nil) { _ in }
+        thread.restoreThreadCache(ifCurrent: cache.namespaceToken())
+        let event = try XCTUnwrap(decode("""
+        [{"type":"whatsapp_message","date":"2026-11-30T19:00:01Z","cursorKey":"whatsapp_api:m1"}]
+        """).first)
+        thread.applyRecentPage(.init(
+            events: Array(repeating: event, count: JourneyService.defaultMessageLimit),
+            messages: [messages[1], messages[3]], writePermit: nil, verifiedEmpty: false
+        ), reset: true)
+        XCTAssertEqual(thread.serverMessages.map(\.id), ["m0", "m1", "m3"])
+        thread.applyRecentPage(.init(
+            events: [], messages: [], writePermit: nil, verifiedEmpty: true
+        ), reset: false)
+        XCTAssertTrue(thread.serverMessages.isEmpty)
+        XCTAssertFalse(thread.hasOlderMessages)
+    }
+
+    @MainActor
+    func testProgressUsesMessageIDsAndOnlyRecentPagesCanUpdateTheSnapshot() async throws {
+        let cache = RistakSnapshotCache.shared
+        cache.reset()
+        defer { cache.reset() }
+        cache.configure(namespace: "test-history-merge")
+        let thread = ConversationViewModel(contactID: "history", seedContact: nil) { _ in }
+        let latest = ChatMessage(id: "latest", contactId: "history", date: "2026-11-30T19:00:00Z",
+                                 direction: .inbound, text: "Último", channel: "whatsapp")
+        var older = latest
+        older.id = "older"
+        older.date = "2026-11-30T18:00:00Z"
+        older.text = "Anterior"
+        var reaction = older
+        reaction.id = "reaction"
+        reaction.messageType = "reaction"
+        reaction.reactionTargetMessageId = "older"
+        reaction.reactionEmoji = "👍"
+
+        thread.applyRecentPage(.init(
+            events: [], messages: [latest], writePermit: nil, verifiedEmpty: false
+        ), reset: true)
+        let recentPermit = try XCTUnwrap(ChatThreadSnapshotCache.beginWrite(contactID: "history"))
+        // El primer elemento de la búsqueda no cambia al añadir la página.
+        thread.searchQuery = "Último"
+        XCTAssertTrue(thread.applyOlderPage([older], contexts: [:]))
+        XCTAssertFalse(thread.applyOlderPage([older], contexts: [:]))
+        XCTAssertFalse(thread.applyOlderPage([reaction], contexts: [:]))
+        XCTAssertEqual(thread.combinedMessages.map(\.id), ["older", "latest"])
+        XCTAssertEqual(thread.combinedMessages.first?.reactions.first?.emoji, "👍")
+        XCTAssertEqual(thread.localSendSignal, 0)
+        let committed = await ChatThreadSnapshotCache.savePrepared(
+            [latest], contactID: "history", flushToDisk: false, using: recentPermit
+        )
+        XCTAssertTrue(committed)
+        XCTAssertEqual(ChatThreadSnapshotCache.load(contactID: "history"), [latest])
+    }
+
     func testRawReactionDefinesBoundaryAndKeepsServerTimestampPrecision() throws {
         let events = try decode("""
         [

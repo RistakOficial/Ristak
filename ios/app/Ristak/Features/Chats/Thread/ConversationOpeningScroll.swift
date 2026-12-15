@@ -31,19 +31,26 @@ struct ConversationViewport {
 /// puede cambiar al abrir el teclado o reemplazar la copia guardada sin que el
 /// usuario haya pedido desplazarse.
 struct ConversationHistoryScrollIntent {
-    private var pending = false
+    private var towardHistory: Bool?
 
     mutating func beginDrag(towardHistory: Bool) {
-        pending = towardHistory
+        self.towardHistory = towardHistory
+    }
+
+    mutating func changeDirection(towardHistory: Bool) {
+        // Tras consumir una página, invertir el gesto no autoriza una segunda.
+        guard let current = self.towardHistory, current != towardHistory else { return }
+        self.towardHistory = towardHistory
     }
 
     mutating func cancel() {
-        pending = false
+        towardHistory = nil
     }
 
     mutating func consume() -> Bool {
-        defer { pending = false }
-        return pending
+        guard towardHistory == true else { return false }
+        cancel()
+        return true
     }
 }
 

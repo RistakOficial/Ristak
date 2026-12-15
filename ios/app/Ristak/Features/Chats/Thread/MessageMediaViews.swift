@@ -101,6 +101,19 @@ enum ChatVisualMediaLayout {
     static let size = CGSize(width: 252, height: 189)
 }
 
+private extension View {
+    /// La fila propone el espacio restante después del reloj y el indicador
+    /// de agente. El archivo, incluso panorámico, nunca decide el tamaño.
+    func chatMediaCanvas(size: CGSize = ChatVisualMediaLayout.size) -> some View {
+        Color.clear
+            .aspectRatio(size, contentMode: .fit)
+            .frame(minWidth: 0, maxWidth: size.width)
+            .overlay { self }
+            .clipped()
+            .contentShape(Rectangle())
+    }
+}
+
 /// Decide la geometría de foto/video antes de que el servidor entregue la URL.
 /// Algunos eventos llegan primero con `messageType` y el adjunto se materializa
 /// en el siguiente refresh. La fila debe nacer con su tamaño definitivo para no
@@ -171,12 +184,7 @@ struct ImageAttachmentView: View {
 
     var body: some View {
         content
-            .frame(
-                width: isSticker ? 196 : ChatVisualMediaLayout.size.width,
-                height: isSticker ? 196 : ChatVisualMediaLayout.size.height
-            )
-            .clipped()
-            .contentShape(Rectangle())
+            .chatMediaCanvas(size: isSticker ? CGSize(width: 196, height: 196) : ChatVisualMediaLayout.size)
             .onTapGesture {
                 if remoteURL != nil || localImage != nil { showsViewer = true }
             }
@@ -467,9 +475,7 @@ struct VideoAttachmentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .padding(9)
             }
-            .frame(width: ChatVisualMediaLayout.size.width, height: ChatVisualMediaLayout.size.height)
-            .clipped()
-            .contentShape(Rectangle())
+            .chatMediaCanvas()
         }
         .buttonStyle(.plain)
         .disabled(videoURL == nil)
@@ -638,7 +644,7 @@ struct AudioMessageView: View {
                     .foregroundStyle(RistakTheme.textDim)
             }
         }
-        .frame(minWidth: 214, alignment: .leading)
+        .frame(minWidth: 0, idealWidth: 214, maxWidth: .infinity, alignment: .leading)
         .onAppear { registerWithCascade() }
         .onDisappear {
             isScrubbing.wrappedValue = false
@@ -843,8 +849,8 @@ struct AudioWaveformView: View {
     var body: some View {
         GeometryReader { proxy in
             let count = Self.barHeights.count
-            let spacing: CGFloat = 2
-            let barWidth = max(1.5, (proxy.size.width - CGFloat(count - 1) * spacing) / CGFloat(count))
+            let spacing = min(2, proxy.size.width / CGFloat(2 * count))
+            let barWidth = (proxy.size.width - CGFloat(count - 1) * spacing) / CGFloat(count)
             HStack(alignment: .center, spacing: spacing) {
                 ForEach(0..<count, id: \.self) { index in
                     let filled = Double(index) / Double(count) <= progress
@@ -1200,7 +1206,8 @@ struct LocationMessageView: View {
                 )) {
                     Marker(location.name ?? "Ubicación", coordinate: coordinate)
                 }
-                .frame(width: 250, height: 124)
+                .frame(minWidth: 0, maxWidth: 250)
+                .frame(height: 124)
                 .allowsHitTesting(false)
 
                 HStack(spacing: RistakTheme.Spacing.xxs) {

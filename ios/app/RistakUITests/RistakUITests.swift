@@ -181,13 +181,14 @@ final class RistakUITests: XCTestCase {
         add(screenshot)
     }
 
-    private func openRealCachedThread() -> XCUIApplication {
+    private func openRealCachedThread(withUpdates: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = [
             "-ristak-ui-testing",
             "-AppleLanguages", "(es)",
             "-AppleLocale", "es_MX"
         ]
+        if withUpdates { app.launchArguments.append("-ristak-thread-updates") }
         app.launchEnvironment = [
             "RISTAK_UI_TEST_MODE": "conversation-scroll",
             "RISTAK_NETWORK_ACCESS": "disabled"
@@ -202,10 +203,12 @@ final class RistakUITests: XCTestCase {
 
     /// SwiftUI puede materializar texto fuera del área visible. Medimos su posición
     /// respecto al campo de escritura, incluyendo el espacio para la hora del mensaje.
-    private func assertLatestMessageBesideComposer(in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertLatestMessageBesideComposer(
+        in app: XCUIApplication, number: Int = 100, file: StaticString = #filePath, line: UInt = #line
+    ) {
         let history = app.scrollViews["ristak-conversation-history"].firstMatch
         let draft = app.textFields["ristak-conversation-draft"].firstMatch
-        let latest = app.staticTexts.matching(NSPredicate(format: "label == %@", "Mensaje de prueba 100")).firstMatch
+        let latest = app.staticTexts.matching(NSPredicate(format: "label == %@", "Mensaje de prueba \(number)")).firstMatch
         guard history.waitForExistence(timeout: 8), draft.waitForExistence(timeout: 5),
               latest.waitForExistence(timeout: 8) else {
             XCTFail("El historial, el último mensaje y el campo de escritura deben estar presentes.", file: file, line: line)
@@ -213,6 +216,8 @@ final class RistakUITests: XCTestCase {
         }
         let message = latest.frame
         let viewport = history.frame.intersection(app.frame)
+        XCTAssertEqual(viewport.width, app.windows.firstMatch.frame.width, accuracy: 1, file: file, line: line)
+        XCTAssertLessThan(message.minX - viewport.minX, 32, "Margen lateral inesperado.", file: file, line: line)
         XCTAssertTrue(viewport.contains(message), "Mensaje \(message), historial visible \(viewport).", file: file, line: line)
         let gap = draft.frame.minY - message.maxY
         XCTAssertGreaterThanOrEqual(gap, 0, "El compositor cubrió el mensaje.", file: file, line: line)
@@ -223,6 +228,43 @@ final class RistakUITests: XCTestCase {
         let app = openRealCachedThread()
         assertLatestMessageBesideComposer(in: app)
         XCTAssertFalse(app.buttons["ristak-conversation-scroll-to-bottom"].exists)
+    }
+
+    func testDelayedHistoryAndIncomingMessagesRespectTheCurrentReadingPosition() throws {
+        let app = openRealCachedThread(withUpdates: true)
+        assertLatestMessageBesideComposer(in: app)
+        app.buttons["deliver-recent-100"].tap()
+        assertLatestMessageBesideComposer(in: app, number: 101)
+
+        let history = app.scrollViews["ristak-conversation-history"].firstMatch
+        let bottom = element(in: app, identifier: "ristak-conversation-scroll-to-bottom")
+        history.swipeDown(velocity: .fast)
+        XCTAssertTrue(bottom.waitForExistence(timeout: 5))
+        // Invertir la dirección antes de que termine la petición anterior.
+        history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.65))
+            .press(forDuration: 0.1, thenDragTo: history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.45)),
+                   withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(bottom.exists)
+        let visible = history.frame.intersection(app.frame)
+        let middle = visible.insetBy(dx: 0, dy: visible.height * 0.30)
+        let messages = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Mensaje de prueba "))
+        let row = try XCTUnwrap(messages.allElementsBoundByIndex.first { middle.contains($0.frame) })
+        let label = row.label
+        let original = row.frame
+        let reading = app.staticTexts[label].firstMatch
+        let older = app.buttons["deliver-history"]
+        older.tap()
+        XCTAssertTrue(older.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(reading.isHittable, "Se perdió \(label) al insertar la página.")
+        XCTAssertEqual(reading.frame.minY, original.minY, accuracy: 3)
+        XCTAssertEqual(reading.frame.minX, original.minX, accuracy: 1)
+        app.buttons["deliver-recent-101"].tap()
+        XCTAssertTrue(app.buttons["deliver-recent-102"].waitForExistence(timeout: 5))
+        XCTAssertTrue(reading.isHittable)
+        XCTAssertEqual(reading.frame.minY, original.minY, accuracy: 3)
+        XCTAssertEqual(reading.frame.minX, original.minX, accuracy: 1)
+        bottom.tap()
+        assertLatestMessageBesideComposer(in: app, number: 102)
     }
 
     func testLastMessageStaysBesideComposerWhenKeyboardOpensAndCloses() {

@@ -143,9 +143,10 @@ solo en capa flotante; copy en español.
   cancela el arrastre o la inercia que siga activa y vuelve al último mensaje con
   un solo toque; el anclaje se reafirma durante la materialización diferida del
   historial y después el control se oculta.
-  Al abrir o reabrir, la conversación muestra el último mensaje junto al
-  campo de escritura. El teclado y los mensajes nuevos respetan el punto de
-  lectura cuando alguien está revisando el historial.
+  Al abrir o reabrir, la conversación ocupa el ancho disponible y muestra el
+  último mensaje junto al campo de escritura. Al leer mensajes anteriores
+  se conserva el lugar elegido, incluso al invertir el gesto, abrir el teclado
+  o recibir más mensajes. El indicador de carga aparece sobre el historial.
   Las reacciones conservan su emoji aunque el mensaje objetivo esté fuera de la
   página cargada o la app arranque desde una caché anterior; los stickers se
   reconocen como imagen en vez de degradarse al texto genérico `Mensaje`.
@@ -156,8 +157,8 @@ solo en capa flotante; copy en español.
   bitmap o thumbnail nunca cambia la altura ni mueve el scroll. La miniatura de
   video se genera y prepara fuera del hilo visual, se reutiliza al reciclar la
   fila y el estado de espera es estático para evitar tirones o destellos.
-  El teclado conserva materializadas las burbujas al primer enfoque: el ancla al
-  fondo es solo inicial y los cambios de frame se estabilizan con la duración de UIKit.
+  En espacios angostos las fotos y videos reducen su tamaño conservando la
+  proporción. Las notas de voz y los mapas también se ajustan al espacio de la fila.
   Composer: cámara directa junto al micrófono para foto/video (se oculta al
   empezar a escribir), envío con flecha inmediata sin transición, adjuntos
   (galería/documentos/ubicación), notas de voz,
@@ -239,7 +240,9 @@ solo en capa flotante; copy en español.
   sanitizado, unit tests, XCUITest sin red, smoke real opt-in y soak de
   10,000-50,000 filas mediante scripts en `ios/app/scripts/`. El harness de hilo
   largo verifica que un flick con inercia seguido de un único toque en **Bajar al
-  final** presenta el último mensaje y oculta la flecha.
+  final** presenta el último mensaje y oculta la flecha. La prueba de respuestas
+  tardías agrega cien mensajes anteriores y mensajes nuevos mientras el usuario
+  lee y compara las coordenadas de la misma burbuja antes y después.
 
 ## Pendientes / brechas conocidas
 

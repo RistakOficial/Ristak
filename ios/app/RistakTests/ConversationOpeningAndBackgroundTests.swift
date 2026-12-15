@@ -73,6 +73,18 @@ final class ConversationOpeningAndBackgroundTests: XCTestCase {
         XCTAssertFalse(intent.consume())
     }
 
+    func testReversingWithinOneDragCancelsThePendingPageWithoutRearmingAConsumedPage() {
+        var intent = ConversationHistoryScrollIntent()
+        intent.beginDrag(towardHistory: true)
+        intent.changeDirection(towardHistory: false)
+        XCTAssertFalse(intent.consume())
+        intent.changeDirection(towardHistory: true)
+        XCTAssertTrue(intent.consume())
+        intent.changeDirection(towardHistory: false)
+        intent.changeDirection(towardHistory: true)
+        XCTAssertFalse(intent.consume())
+    }
+
     func testEmptyProjectionChecksStoredMessagesOnlyWhenHistoryIsExpected() {
         XCTAssertTrue(ConversationPagePolicy.needsSourceVerification(pageIsEmpty: true, historyExpected: true))
         XCTAssertFalse(ConversationPagePolicy.needsSourceVerification(pageIsEmpty: true, historyExpected: false))

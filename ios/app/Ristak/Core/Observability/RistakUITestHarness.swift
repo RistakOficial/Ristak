@@ -52,27 +52,72 @@ struct RistakConversationScrollUITestHarnessView: View {
                 }
             }
             .navigationDestination(for: String.self) { id in
-                ConversationScreen(contactID: id, seedContact: nil, onInboxActivity: { _ in })
+                if ProcessInfo.processInfo.arguments.contains("-ristak-thread-updates") {
+                    ConversationUpdatesFixture(contactID: id)
+                } else {
+                    ConversationScreen(contactID: id, seedContact: nil, onInboxActivity: { _ in })
+                }
             }
         }
         .task {
             let cache = RistakSnapshotCache.shared
             cache.configure(namespace: "uitest-thread-scroll")
             guard let permit = ChatThreadSnapshotCache.beginWrite(contactID: contactID) else { return }
-            let messages = (1...100).map { index in
-                ChatMessage(
-                    id: "message-\(index)",
-                    contactId: contactID,
-                    date: Date(timeIntervalSince1970: 1_750_000_000 + Double(index * 3600)).ISO8601Format(),
-                    direction: .inbound,
-                    text: "Mensaje de prueba \(index)",
-                    channel: "whatsapp"
-                )
-            }
+            let messages = (1...100).map { Self.message($0, contactID: contactID) }
             hasSnapshot = await ChatThreadSnapshotCache.savePrepared(
                 messages, contactID: contactID, flushToDisk: false, using: permit
             )
         }
+    }
+
+    static func message(_ index: Int, contactID: String) -> ChatMessage {
+        ChatMessage(
+            id: "message-\(index)",
+            contactId: contactID,
+            date: Date(timeIntervalSince1970: 1_750_000_000 + Double(index * 3600)).ISO8601Format(),
+            direction: .inbound,
+            text: "Mensaje de prueba \(index)",
+            channel: "whatsapp"
+        )
+    }
+}
+
+/// Permite entregar respuestas en puntos precisos del recorrido sin depender
+/// de la velocidad del simulador. Se usan los merges y la pantalla reales.
+private struct ConversationUpdatesFixture: View {
+    @State private var model: ConversationViewModel
+    @State private var deliveredHistory = false
+    @State private var latest = 100
+
+    init(contactID: String) {
+        _model = State(initialValue: ConversationViewModel(contactID: contactID, seedContact: nil) { _ in })
+    }
+
+    var body: some View {
+        ConversationScreen(viewModel: model)
+            .overlay(alignment: .topTrailing) {
+                HStack {
+                    if !deliveredHistory {
+                        Button("Anteriores") {
+                            let older = (-99...0).map {
+                                RistakConversationScrollUITestHarnessView.message($0, contactID: model.contactID)
+                            }
+                            deliveredHistory = model.applyOlderPage(older, contexts: [:])
+                        }
+                        .accessibilityIdentifier("deliver-history")
+                    }
+                    Button("Nuevo") {
+                        latest += 1
+                        let incoming = RistakConversationScrollUITestHarnessView.message(latest, contactID: model.contactID)
+                        model.applyRecentPage(.init(
+                            events: [], messages: [incoming], writePermit: nil, verifiedEmpty: false
+                        ), reset: false)
+                    }
+                    .accessibilityIdentifier("deliver-recent-\(latest)")
+                }
+                .buttonStyle(.borderedProminent)
+                .padding()
+            }
     }
 }
 

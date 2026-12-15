@@ -164,12 +164,9 @@ final class ConversationViewModel {
     private(set) var scheduledTickNow = Date()
     private var scheduledTickTask: Task<Void, Never>?
 
-    /// Señal para que la vista baje al final (envíos / mensaje nuevo abajo).
-    private(set) var scrollToBottomSignal = 0
-    /// Id que debe quedar arriba tras prepender historial.
-    var pendingScrollAnchorID: String?
-    /// La vista lo actualiza con la geometría del scroll.
-    var isNearBottom = true
+    /// Sólo un envío propio solicita un salto. La pantalla decide si sigue
+    /// el final al recibir mensajes, sin órdenes de scroll desde la red.
+    private(set) var localSendSignal = 0
 
     var searchQuery: String = "" {
         didSet { if searchQuery != oldValue { rebuildTimeline() } }
@@ -490,15 +487,28 @@ final class ConversationViewModel {
     private func loadConversation(reset: Bool, generation: UInt64) async throws {
         let recent = try await fetchRecentConversationWithEmptyRecovery(generation: generation)
         guard isCurrentThread(generation), !Task.isCancelled else { throw CancellationError() }
+        applyRecentPage(recent, reset: reset)
+    }
+
+    func applyRecentPage(_ recent: RecentConversationResult, reset: Bool) {
         var freshContexts = ConversationTimelineBuilder.buildCommentContexts(from: recent.events)
         let replacesPrevious = ConversationPagePolicy.replacesPreviousMessages(
             isInitialLoad: reset, verifiedEmpty: recent.verifiedEmpty
         )
         let merged: [ChatMessage]
         if replacesPrevious {
-            merged = recent.messages
             historyCursor = JourneyService.nextHistoryCursor(in: recent.events)
             hasOlderMessages = historyCursor != nil
+            // Si entraron mensajes desde la última apertura, el límite de la
+            // página pudo avanzar mientras el usuario ya leía la copia local.
+            // Conserva sólo el tramo anterior a un borde compartido. Dentro
+            // de la página manda la red, también si faltan filas eliminadas.
+            if isShowingCachedData, hasOlderMessages, let first = recent.messages.first,
+               let boundary = serverMessages.firstIndex(where: { $0.id == first.id }), boundary > 0 {
+                merged = ChatJourneyParser.mergeById(Array(serverMessages[..<boundary]) + recent.messages)
+            } else {
+                merged = recent.messages
+            }
         } else {
             merged = ChatJourneyParser.mergeById(serverMessages + recent.messages)
             freshContexts.merge(commentContexts) { fresh, _ in fresh }
@@ -514,7 +524,7 @@ final class ConversationViewModel {
         isShowingCachedData = false
     }
 
-    private struct RecentConversationResult {
+    struct RecentConversationResult {
         let events: [JourneyEvent]
         let messages: [ChatMessage]
         let writePermit: ChatThreadSnapshotCache.WritePermit?
@@ -589,18 +599,6 @@ final class ConversationViewModel {
         ChatThreadSnapshotCache.saveMarkers(activityMarkers, contactID: contactID)
     }
 
-    /// Guarda los últimos mensajes del servidor (nunca optimistas) para reabrir
-    /// el hilo al instante la próxima vez.
-    private func persistThreadCache(
-        using writePermit: ChatThreadSnapshotCache.WritePermit? = nil
-    ) {
-        ChatThreadSnapshotCache.save(
-            serverMessages,
-            contactID: contactID,
-            using: writePermit
-        )
-    }
-
     /// Hidrata el estado del agente desde la caché instantánea para pintar el
     /// robot del header (controles/activo/señal) AL INSTANTE, sin esperar los
     /// ~10 s del fetch en frío. Idempotente y no destructivo: solo hidrata si aún
@@ -625,8 +623,7 @@ final class ConversationViewModel {
     private func applyServerMessages(
         _ messages: [ChatMessage],
         contexts: [String: CommentPostContext],
-        cacheWritePermit: ChatThreadSnapshotCache.WritePermit? = nil,
-        followsNewMessages: Bool = true
+        cacheWritePermit: ChatThreadSnapshotCache.WritePermit?
     ) {
         let messagesChanged = messages != serverMessages
         let contextsChanged = contexts != commentContexts
@@ -638,24 +635,20 @@ final class ConversationViewModel {
         // borrar el globo optimista.
         guard messagesChanged || contextsChanged || !optimisticMessages.isEmpty else { return }
 
-        let previousLatest = combinedMessages.last(where: { !$0.isScheduled })?.id
-
         if messagesChanged {
             serverMessages = messages
             refreshSelectedHighLevelWhatsAppRouteIfNeeded()
-            persistThreadCache(using: cacheWritePermit)
+            // Una página antigua no puede adelantar la versión del respaldo
+            // y descartar la respuesta reciente que aún está en vuelo.
+            if let cacheWritePermit {
+                ChatThreadSnapshotCache.save(serverMessages, contactID: contactID, using: cacheWritePermit)
+            }
         }
         if contextsChanged {
             commentContexts = contexts
         }
         reconcileOptimisticMessages()
         rebuildCombined()
-
-        // Auto-revelar solo si el usuario ya está pegado abajo.
-        if followsNewMessages, let latest = combinedMessages.last(where: { !$0.isScheduled })?.id,
-           latest != previousLatest, isNearBottom {
-            scrollToBottomSignal &+= 1
-        }
     }
 
     private func applyScheduled(_ items: [ScheduledChatMessage]?) {
@@ -882,19 +875,8 @@ final class ConversationViewModel {
                 historyCursor = JourneyService.nextHistoryCursor(in: events, preceding: cursor)
                 hasOlderMessages = historyCursor != nil
                 let older = ChatJourneyParser.buildMessages(contactId: contactID, events: events, appBaseURL: appBaseURL)
-                if !older.isEmpty {
-                    var contexts = ConversationTimelineBuilder.buildCommentContexts(from: events)
-                    contexts.merge(commentContexts) { _, current in current }
-                    let merged = JourneyService.mergeOlderPage(existing: serverMessages, older: older)
-                    let anchorID = dayGroups.first?.items.first?.id
-                    applyServerMessages(merged, contexts: contexts, followsNewMessages: false)
-                    if let anchorID,
-                       let newFirstID = dayGroups.first?.items.first?.id,
-                       newFirstID != anchorID,
-                       timeline.contains(where: { $0.id == anchorID }) {
-                        pendingScrollAnchorID = anchorID
-                        return
-                    }
+                if applyOlderPage(older, contexts: ConversationTimelineBuilder.buildCommentContexts(from: events)) {
+                    return
                 }
                 guard let next = historyCursor else { return }
                 cursor = next
@@ -903,6 +885,19 @@ final class ConversationViewModel {
                 return
             }
         }
+    }
+
+    /// La primera fila puede ser una cita anterior a todas las páginas de
+    /// mensajes. Sólo seguimos buscando si el merge no añadió ninguna burbuja
+    /// (duplicados o reacciones absorbidas). La posición pertenece a la vista.
+    func applyOlderPage(_ older: [ChatMessage], contexts: [String: CommentPostContext]) -> Bool {
+        guard !older.isEmpty else { return false }
+        let knownIDs = Set(serverMessages.map(\.id))
+        let merged = JourneyService.mergeOlderPage(existing: serverMessages, older: older)
+        let addedMessages = merged.contains { !knownIDs.contains($0.id) }
+        let mergedContexts = contexts.merging(commentContexts) { _, current in current }
+        applyServerMessages(merged, contexts: mergedContexts, cacheWritePermit: nil)
+        return addedMessages
     }
 
     // MARK: - Polling / realtime / presencia
@@ -937,7 +932,6 @@ final class ConversationViewModel {
         olderPageTask?.cancel()
         olderPageTask = nil
         isLoadingOlder = false
-        pendingScrollAnchorID = nil
         refreshBurstGate.reset()
         needsScheduledRefresh = false
         fallbackPollingScheduled = false
@@ -2050,9 +2044,7 @@ final class ConversationViewModel {
         optimistic.replyToMessageId = reply?.id
         optimistic.replyToProviderMessageId = reply?.providerMessageId
         appendOptimistic(optimistic, restore: FailedSendPayload(text: text, attachment: nil))
-        if preserveComposer {
-            scrollToBottomSignal &+= 1
-        } else {
+        if !preserveComposer {
             clearComposerAfterSend()
         }
 
@@ -2092,9 +2084,7 @@ final class ConversationViewModel {
             )
         }
         appendOptimistic(optimistic, restore: FailedSendPayload(text: text, attachment: drafts.first))
-        if preserveComposer {
-            scrollToBottomSignal &+= 1
-        } else {
+        if !preserveComposer {
             clearComposerAfterSend()
         }
 
@@ -2301,7 +2291,7 @@ final class ConversationViewModel {
         inFlightExternalIds.insert(message.id)
         rebuildCombined()
         onInboxActivity(ChatInboxActivity(message: message))
-        scrollToBottomSignal &+= 1
+        localSendSignal &+= 1
     }
 
     private func applySendResult(_ result: MessageSendResult, to externalId: String) {

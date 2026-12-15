@@ -154,8 +154,20 @@ cuando la fila viene de una búsqueda remota. Cada apertura monta un solo hilo.
 El scroll nativo ancla al final al abrir y conserva esa intención durante
 cambios de tamaño mientras el usuario siga los mensajes recientes. Un gesto
 hacia el historial, o un salto a un mensaje citado, suspende el seguimiento
-hasta que el usuario vuelva al final. Las páginas anteriores se solicitan de
-una en una y preservan el ancla si el usuario sigue consultando el historial.
+hasta que el usuario vuelva al final. La vista mantiene la posición por
+identidad de las filas. El modelo sólo pide bajar al enviar un mensaje propio.
+Insertar una página nunca ordena volver al primer mensaje que existía al
+pedirla. El indicador queda fuera de las filas y el ancho de la conversación
+depende de su columna, incluso cuando cambia el tipo de adjunto visible.
+
+Cada gesto hacia el inicio permite una página con mensajes nuevos para el
+historial. Si sólo llegaron duplicados o reacciones absorbidas, se puede seguir
+el cursor hasta un máximo de tres consultas. La primera cita o pago visible
+es independiente de ese avance. Sólo las consultas recientes con permiso de
+escritura actualizan el respaldo de los últimos mensajes. Si la primera página
+está completa y su primer mensaje existe en la copia local, se conserva el
+tramo anterior a ese mensaje. La red sustituye todo el tramo cubierto y un
+vacío confirmado sigue retirando la copia.
 
 El registro push arranca en paralelo con `AppConfigStore` y se repite unicamente si al
 terminar cambio el filtro de calendarios.

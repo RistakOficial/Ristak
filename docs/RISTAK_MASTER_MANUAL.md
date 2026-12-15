@@ -4033,11 +4033,11 @@ En iOS, abrir o cerrar el teclado conserva el borde inferior mientras se siguen
 los mensajes recientes y respeta la posición de quien lee el historial.
 La bandeja conserva el contacto elegido desde una búsqueda, admite una sola
 apertura y delega el marcado como leído al hilo cuando el historial se confirma.
-En iOS, abrir o cerrar el teclado no reutiliza el ancla inicial como política de
-redimensionamiento: si el usuario estaba abajo, el hilo estabiliza el centinela
-inferior antes y después de la animación real de UIKit. Esto evita que el
-`LazyVStack` apunte a una región no materializada y deje temporalmente invisibles
-las burbujas mientras se escribe.
+El historial de iPhone y iPad usa el ancho disponible desde la apertura.
+Las fotos, videos, mapas y audios se adaptan al espacio que queda en cada fila.
+Al cambiar de dirección mientras llegan mensajes anteriores, la conversación
+mantiene el lugar actual de lectura. El indicador de carga tampoco mueve las
+burbujas. Sólo la consulta reciente actualiza el respaldo que se verá al reabrir.
 
 El mismo contrato aplica al chat dentro del modal de contacto: debe usar
 `/contacts/:id/conversation` para no mezclar eventos de viaje, visitas, compras

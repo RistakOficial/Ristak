@@ -31,7 +31,6 @@ struct ConversationScreen: View {
     /// real. Un relayout o una descarga de media nunca deben dispararlo.
     @State private var historyBoundaryIsNear = false
     @State private var conversationDragIsActive = false
-    @State private var acceptsHistoryAnchor = false
     @State private var pendingAppointmentConfirmationAction: AppointmentConfirmationAction?
 
     @Environment(AppConfigStore.self) private var appConfig
@@ -45,17 +44,29 @@ struct ConversationScreen: View {
         seedContact: ChatContact?,
         onInboxActivity: @escaping (ChatInboxActivity) -> Void
     ) {
-        _viewModel = State(initialValue: ConversationViewModel(
+        self.init(viewModel: ConversationViewModel(
             contactID: contactID,
             seedContact: seedContact,
             onInboxActivity: onInboxActivity
         ))
     }
 
+    init(viewModel: ConversationViewModel) {
+        _viewModel = State(initialValue: viewModel)
+    }
+
     var body: some View {
         // El dueño del stream y de la primera carga permanece montado aunque
         // el contenido cambie de carga a mensajes o a respaldo local.
         ZStack { content }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+            // La barra debe estar en la navegación desde el primer layout,
+            // incluso si la caché o la red aún no entregan la primera página.
+            .searchable(
+                text: bindableViewModel.searchQuery,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "Buscar en este chat"
+            )
             .navigationBarTitleDisplayMode(.inline)
             // Dentro del hilo el dock estorba (paridad mobile/: la conversación
             // toma toda la pantalla). Solo se oculta en compacto (iPhone); en el
@@ -196,7 +207,7 @@ struct ConversationScreen: View {
             accessDenied: viewModel.accessDenied,
             loadErrorMessage: viewModel.loadErrorMessage,
             hasLoadedOnce: viewModel.hasLoadedOnce,
-            timelineIsEmpty: viewModel.timeline.isEmpty,
+            timelineIsEmpty: viewModel.timeline.isEmpty && !viewModel.isShowingCachedData,
             blocksCachedHistory: viewModel.blocksCachedHistory
         ) {
         case .accessDenied:
@@ -226,11 +237,6 @@ struct ConversationScreen: View {
                 ComposerView(viewModel: viewModel)
             }
         }
-        .searchable(
-            text: bindableViewModel.searchQuery,
-            placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: "Buscar en este chat"
-        )
     }
 
     private var messageHistory: some View {
@@ -240,8 +246,6 @@ struct ConversationScreen: View {
                 // una `Section` por día cuya cabecera es la píldora de fecha que
                 // flota arriba mientras te desplazas dentro de ese día.
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    olderMessagesHeader
-
                     if viewModel.timeline.isEmpty {
                         emptyState
                             .padding(.top, 80)
@@ -250,6 +254,7 @@ struct ConversationScreen: View {
                             Section {
                                 ForEach(group.items) { item in
                                     timelineRow(item)
+                                        .frame(minWidth: 0, maxWidth: .infinity)
                                         .id(item.id)
                                 }
                                 // Respiro inferior del grupo: sumado al inset de
@@ -264,10 +269,14 @@ struct ConversationScreen: View {
                         }
                     }
                 }
-                .padding(.horizontal, RistakTheme.Spacing.sm)
                 .scrollTargetLayout()
+                .padding(.horizontal, RistakTheme.Spacing.sm)
+                // Una fila corta o un adjunto que se materializa al desplazar
+                // no puede redefinir el ancho del resto de la conversación.
+                .containerRelativeFrame(.horizontal, alignment: .leading)
             }
             .accessibilityIdentifier("ristak-conversation-history")
+            .contentMargins(.horizontal, 0, for: .scrollContent)
             .contentMargins(.bottom, 0, for: .scrollContent)
             .background { ChatWallpaperBackground() }
             .scrollPosition($threadPosition)
@@ -275,7 +284,7 @@ struct ConversationScreen: View {
             // SwiftUI conserva el borde al medir burbujas o cambiar el viewport
             // (teclado, compositor, barras) mientras el usuario sigue el final.
             .defaultScrollAnchor(viewport.followsLatest ? .bottom : nil, for: .sizeChanges)
-            .defaultScrollAnchor(.bottom, for: .alignment)
+            .defaultScrollAnchor(.bottomLeading, for: .alignment)
             // El teclado se cierra al arrastrar el hilo…
             .scrollDismissesKeyboard(.interactively)
             // …y también al tocar fuera del composer/campo de texto (paridad
@@ -287,11 +296,13 @@ struct ConversationScreen: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 6)
                     .onChanged { value in
-                        guard abs(value.translation.height) > abs(value.translation.width),
-                              !conversationDragIsActive else { return }
-                        conversationDragIsActive = true
-                        if value.translation.height < 0 { acceptsHistoryAnchor = false }
-                        historyScrollIntent.beginDrag(towardHistory: value.translation.height > 0)
+                        guard abs(value.translation.height) > abs(value.translation.width) else { return }
+                        if !conversationDragIsActive {
+                            conversationDragIsActive = true
+                            historyScrollIntent.beginDrag(towardHistory: value.translation.height > 0)
+                        } else if abs(value.velocity.height) > abs(value.velocity.width) {
+                            historyScrollIntent.changeDirection(towardHistory: value.velocity.height > 0)
+                        }
                         requestOlderMessagesAtBoundary()
                     }
                     .onEnded { _ in
@@ -302,17 +313,10 @@ struct ConversationScreen: View {
                 if phase == .interacting {
                     isReturningToLatest = false
                     viewport.beginUserScroll()
-                    viewModel.isNearBottom = false
                 } else if phase == .idle {
                     conversationDragIsActive = false
                     historyScrollIntent.cancel()
-                    let wasScrolling = viewport.userIsScrolling
                     viewport.endUserScroll(distanceFromBottom: Self.distanceFromBottom(context.geometry))
-                    viewModel.isNearBottom = viewport.followsLatest
-                    if wasScrolling && viewport.followsLatest {
-                        acceptsHistoryAnchor = false
-                        threadPosition.scrollTo(edge: .bottom)
-                    }
                 }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
@@ -327,8 +331,20 @@ struct ConversationScreen: View {
                 historyBoundaryIsNear = isNearHistoryBoundary
                 requestOlderMessagesAtBoundary()
             }
+            .onChange(of: viewModel.hasLoadedOnce) { _, loaded in
+                if loaded { requestOlderMessagesAtBoundary() }
+            }
             .refreshable {
                 await viewModel.refreshSilently()
+            }
+            .overlay(alignment: .topLeading) {
+                if viewModel.isLoadingOlder && historyBoundaryIsNear {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(RistakTheme.Spacing.sm)
+                        .accessibilityLabel("Cargando mensajes anteriores")
+                        .allowsHitTesting(false)
+                }
             }
             .overlay(alignment: .top) {
                 if viewModel.isShowingCachedData && viewModel.loadErrorMessage != nil {
@@ -347,18 +363,10 @@ struct ConversationScreen: View {
                     threadPosition.scrollTo(edge: .bottom)
                 }
             )
-            .onChange(of: viewModel.scrollToBottomSignal) { _, _ in
+            .onChange(of: viewModel.localSendSignal) { _, _ in
                 guard !viewport.userIsScrolling, !conversationDragIsActive else { return }
                 prepareForJump(followLatest: true)
                 threadPosition.scrollTo(edge: .bottom)
-            }
-            .onChange(of: viewModel.pendingScrollAnchorID) { _, anchorID in
-                guard let anchorID else { return }
-                if acceptsHistoryAnchor && !viewport.followsLatest {
-                    proxy.scrollTo(anchorID, anchor: .top)
-                }
-                acceptsHistoryAnchor = false
-                viewModel.pendingScrollAnchorID = nil
             }
             .onChange(of: quoteScrollTargetID) { _, targetID in
                 guard let targetID else { return }
@@ -382,17 +390,15 @@ struct ConversationScreen: View {
     }
 
     private func requestOlderMessagesAtBoundary() {
-        guard historyBoundaryIsNear, historyScrollIntent.consume() else { return }
-        acceptsHistoryAnchor = true
+        guard historyBoundaryIsNear, viewModel.hasLoadedOnce, viewModel.hasOlderMessages,
+              !viewModel.isLoadingOlder, historyScrollIntent.consume() else { return }
         viewModel.loadOlderIfNeeded()
     }
 
     private func prepareForJump(followLatest: Bool) {
         isReturningToLatest = false
         historyScrollIntent.cancel()
-        acceptsHistoryAnchor = false
         viewport.jump(followLatest: followLatest)
-        viewModel.isNearBottom = followLatest
     }
 
     // MARK: - Agrupación por día (cabeceras pegajosas)
@@ -589,16 +595,6 @@ struct ConversationScreen: View {
     }
 
     // MARK: - Piezas
-
-    @ViewBuilder
-    private var olderMessagesHeader: some View {
-        if viewModel.isLoadingOlder {
-            ProgressView()
-                .controlSize(.small)
-                .padding(.vertical, RistakTheme.Spacing.sm)
-                .frame(maxWidth: .infinity)
-        }
-    }
 
     @ViewBuilder
     private var emptyState: some View {
