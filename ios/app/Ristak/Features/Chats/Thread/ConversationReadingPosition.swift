@@ -43,7 +43,7 @@ final class ConversationReadingPosition: NSObject {
     private weak var scroll: UIScrollView?
     private var anchor: (id: String, y: CGFloat)?
     private var link: CADisplayLink?
-    private var remainingFrames = 0
+    private var deadline: CFTimeInterval = 0
     private var recoverMissingRow: (() -> Void)?
 
     func register(_ marker: ConversationRowMarker.Marker) {
@@ -52,6 +52,9 @@ final class ConversationReadingPosition: NSObject {
 
     func capture(before items: [ConversationTimelineItem], position: Binding<ScrollPosition>) {
         // Varias respuestas pueden coincidir antes del siguiente layout.
+        // La barra de búsqueda tarda en plegarse. La duración debe ser la
+        // misma en una pantalla de 60 Hz y en una de 120 Hz.
+        deadline = CACurrentMediaTime() + 0.35
         if let anchor, items.contains(where: { $0.id == anchor.id }) { return }
         cancel()
         let rows = markers.allObjects
@@ -78,7 +81,6 @@ final class ConversationReadingPosition: NSObject {
         }
         // Ventana acotada al layout del cambio. No queda ningún observador
         // activo durante la lectura, ni se reintenta después de un gesto.
-        remainingFrames = 6
         let displayLink = CADisplayLink(target: self, selector: #selector(reconcile(_:)))
         link = displayLink
         displayLink.add(to: .main, forMode: .common)
@@ -91,8 +93,7 @@ final class ConversationReadingPosition: NSObject {
             cancel()
             return
         }
-        remainingFrames -= 1
-        defer { if remainingFrames == 0 { cancel() } }
+        defer { if sender.targetTimestamp >= deadline { cancel() } }
         guard let row = markers.allObjects.first(where: {
             $0.rowID == anchor.id && $0.window === window && !$0.isHidden && $0.scrollView === scroll
         }) else {

@@ -408,11 +408,13 @@ struct ConversationScreen: View {
     }
 
     private func prepareForJump(followLatest: Bool) {
-        reading.cancel()
         isReturningToLatest = false
         historyScrollIntent.cancel()
         viewport.jump(followLatest: followLatest)
         viewModel.setTimelineScrolling(false)
+        // Publicar las filas aplazadas puede haber medido otra burbuja.
+        // El destino elegido por el usuario siempre gana.
+        reading.cancel()
     }
 
     /// Orden de SOLO mensajes (sin días ni markers) para la cascada de audios:
