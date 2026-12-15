@@ -128,6 +128,9 @@ final class ConversationViewModel {
     private(set) var commentContexts: [String: CommentPostContext] = [:]
 
     private(set) var timeline: [ConversationTimelineItem] = []
+    @ObservationIgnored var willChangeTimeline: (([ConversationTimelineItem]) -> Void)?
+    @ObservationIgnored private var timelineScrolling = false
+    @ObservationIgnored private var timelineNeedsUpdate = false
     private(set) var dayIndex = ConversationDayIndex()
     private(set) var combinedMessages: [ChatMessage] = []
 
@@ -834,7 +837,19 @@ final class ConversationViewModel {
         }
     }
 
+    // Recibir y reconciliar los datos no espera al gesto. Sólo se agrupa la
+    // actualización visual para no interrumpir el arrastre o la inercia.
+    func setTimelineScrolling(_ scrolling: Bool) {
+        timelineScrolling = scrolling
+        if !scrolling && timelineNeedsUpdate { rebuildTimeline() }
+    }
+
     private func rebuildTimeline() {
+        guard !timelineScrolling else {
+            timelineNeedsUpdate = true
+            return
+        }
+        timelineNeedsUpdate = false
         let items = ConversationTimelineBuilder.build(
             messages: combinedMessages,
             markers: activityMarkers,
@@ -842,6 +857,7 @@ final class ConversationViewModel {
             searchQuery: searchQuery
         )
         if items != timeline {
+            willChangeTimeline?(items)
             timeline = items
             dayIndex = ConversationDayIndex(items)
         }

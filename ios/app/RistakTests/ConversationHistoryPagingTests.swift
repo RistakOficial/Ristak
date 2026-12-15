@@ -3,6 +3,42 @@ import XCTest
 
 final class ConversationHistoryPagingTests: XCTestCase {
     @MainActor
+    func testUpdatesDuringDecelerationArePresentedTogetherAfterTheGesture() {
+        let thread = ConversationViewModel(contactID: "history", seedContact: nil) { _ in }
+        let first = ChatMessage(id: "a", contactId: "history", date: "2026-11-30T19:00:00Z",
+                                direction: .inbound, text: "Primero", channel: "whatsapp")
+        var older = first
+        older.id = "older"
+        older.date = "2026-11-30T18:00:00Z"
+        var incoming = first
+        incoming.id = "b"
+        incoming.date = "2026-11-30T20:00:00Z"
+        thread.applyRecentPage(.init(
+            events: [], messages: [first], writePermit: nil, verifiedEmpty: false
+        ), reset: true)
+        let visible = thread.timeline
+        var changes = 0
+        thread.willChangeTimeline = { [weak thread] next in
+            XCTAssertEqual(thread?.timeline, visible)
+            XCTAssertTrue(next.contains { $0.id == "older" })
+            XCTAssertTrue(next.contains { $0.id == "b" })
+            changes += 1
+        }
+        thread.setTimelineScrolling(true)
+        XCTAssertTrue(thread.applyOlderPage([older], contexts: [:]))
+        thread.applyRecentPage(.init(
+            events: [], messages: [incoming], writePermit: nil, verifiedEmpty: false
+        ), reset: false)
+        XCTAssertEqual(thread.serverMessages.count, 3)
+        XCTAssertEqual(thread.timeline, visible)
+        XCTAssertEqual(changes, 0)
+        thread.setTimelineScrolling(false)
+        thread.setTimelineScrolling(false)
+        XCTAssertEqual(changes, 1)
+        XCTAssertTrue(thread.timeline.contains { $0.id == "b" })
+    }
+
+    @MainActor
     func testShiftedFreshPageKeepsOnlyTheCachedPrefixOutsideItsWindow() async throws {
         let cache = RistakSnapshotCache.shared
         cache.reset()

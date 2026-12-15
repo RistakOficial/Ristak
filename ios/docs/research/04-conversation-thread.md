@@ -114,8 +114,10 @@ Cliente (RN, App.tsx:18860–18888; `/movil` PhoneChat.tsx:5706–5780):
 En iOS la página usa el cursor compuesto del primer evento crudo y la
 identidad de las burbujas para comprobar si hubo avance. El gesto hacia
 mensajes anteriores se consume una sola vez, incluso si cambia de dirección.
-El indicador de carga se superpone. Al insertar las filas, SwiftUI mantiene
-el lugar actual de lectura sin ejecutar un salto a una burbuja anterior.
+El indicador de carga se superpone. Los cambios visuales que llegan en pleno
+gesto se aplican juntos al detenerse. Se mide la burbuja actual antes de
+insertar las filas y se corrige el desplazamiento residual de la lista. Nunca
+se reutiliza la posición del momento en que se pidió la página.
 
 ### 1.4 Polling / refresco en vivo
 

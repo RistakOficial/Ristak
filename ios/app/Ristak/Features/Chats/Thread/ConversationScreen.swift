@@ -24,6 +24,7 @@ struct ConversationScreen: View {
     // SwiftUI todavía está calculando las alturas de las secciones.
     @State private var threadPosition = ScrollPosition(idType: String.self, edge: .bottom)
     @State private var viewport = ConversationViewport()
+    @State private var reading = ConversationReadingPosition()
     @State private var isAtLatest = true
     @State private var isReturningToLatest = false
     @State private var historyScrollIntent = ConversationHistoryScrollIntent()
@@ -101,6 +102,9 @@ struct ConversationScreen: View {
                 presence.startViewing(contactID: viewModel.contactID)
             }
             .onDisappear {
+                reading.cancel()
+                viewModel.willChangeTimeline = nil
+                viewModel.setTimelineScrolling(false)
                 historyScrollIntent.cancel()
                 viewModel.stopPolling()
                 presence.stopViewing()
@@ -252,12 +256,19 @@ struct ConversationScreen: View {
                         ForEach(viewModel.timeline) { item in
                             timelineRow(item)
                                 .frame(minWidth: 0, maxWidth: .infinity)
+                                .padding(.horizontal, RistakTheme.Spacing.sm)
+                                .background {
+                                    if case .day = item {
+                                        EmptyView()
+                                    } else {
+                                        ConversationRowMarker(id: item.id, reading: reading)
+                                    }
+                                }
                                 .id(item.id)
                         }
                     }
                 }
                 .scrollTargetLayout()
-                .padding(.horizontal, RistakTheme.Spacing.sm)
                 // Medir fuera del scroll evita que sus propias filas y márgenes
                 // vuelvan a cambiar el ancho al materializarse un adjunto.
                 .frame(width: column.size.width, alignment: .leading)
@@ -269,6 +280,14 @@ struct ConversationScreen: View {
             // Cerca del inicio, la primera fecha puede cambiar de lugar al
             // completar ese día. Conservar la fila central evita seguirla.
             .scrollPosition($threadPosition, anchor: .center)
+            .onAppear {
+                let state = $viewport
+                let position = $threadPosition
+                viewModel.willChangeTimeline = { [weak reading] items in
+                    guard !state.wrappedValue.followsLatest else { return }
+                    reading?.capture(before: items, position: position)
+                }
+            }
             .modifier(FloatingConversationDay(index: viewModel.dayIndex))
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // SwiftUI conserva el borde al medir burbujas o cambiar el viewport
@@ -300,13 +319,16 @@ struct ConversationScreen: View {
                     }
             )
             .onScrollPhaseChange { _, phase, context in
+                if phase == .tracking || phase == .interacting { reading.cancel() }
                 if phase == .interacting {
                     isReturningToLatest = false
                     viewport.beginUserScroll()
+                    viewModel.setTimelineScrolling(true)
                 } else if phase == .idle {
                     conversationDragIsActive = false
                     historyScrollIntent.cancel()
                     viewport.endUserScroll(distanceFromBottom: Self.distanceFromBottom(context.geometry))
+                    viewModel.setTimelineScrolling(false)
                 }
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in
@@ -386,9 +408,11 @@ struct ConversationScreen: View {
     }
 
     private func prepareForJump(followLatest: Bool) {
+        reading.cancel()
         isReturningToLatest = false
         historyScrollIntent.cancel()
         viewport.jump(followLatest: followLatest)
+        viewModel.setTimelineScrolling(false)
     }
 
     /// Orden de SOLO mensajes (sin días ni markers) para la cascada de audios:
