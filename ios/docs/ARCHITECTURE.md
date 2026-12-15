@@ -155,7 +155,10 @@ El scroll nativo ancla al final al abrir y conserva esa intención durante
 cambios de tamaño mientras el usuario siga los mensajes recientes. Un gesto
 hacia el historial, o un salto a un mensaje citado, suspende el seguimiento
 hasta que el usuario vuelva al final. La vista mantiene la posición por
-identidad de las filas. El modelo sólo pide bajar al enviar un mensaje propio.
+identidad de las filas. El historial tiene una fila por mensaje, evento o
+separador de día. Al salir el separador por arriba, la fecha flota en una
+capa independiente para que su altura no se sume otra vez al insertar filas.
+El modelo sólo pide bajar al enviar un mensaje propio.
 Insertar una página nunca ordena volver al primer mensaje que existía al
 pedirla. El indicador queda fuera de las filas y el ancho de la conversación
 depende de su columna, incluso cuando cambia el tipo de adjunto visible.

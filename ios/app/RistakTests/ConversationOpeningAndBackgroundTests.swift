@@ -2,6 +2,24 @@ import XCTest
 @testable import Ristak
 
 final class ConversationOpeningAndBackgroundTests: XCTestCase {
+    func testFloatingDateUsesFirstVisibleRowAndDoesNotDuplicateTheSeparator() {
+        func message(_ id: String) -> ConversationTimelineItem {
+            .message(ChatMessage(
+                id: id, contactId: "contact", date: "",
+                direction: .inbound, text: id, channel: "whatsapp"
+            ))
+        }
+        let index = ConversationDayIndex([
+            message("undated"), .day(id: "day-a", label: "Ayer"), message("a"),
+            .day(id: "day-b", label: "Hoy"), message("b")
+        ])
+        XCTAssertNil(index.floatingLabel(visibleIDs: ["undated", "day-a", "a"]))
+        XCTAssertNil(index.floatingLabel(visibleIDs: ["a", "day-a"]))
+        XCTAssertEqual(index.floatingLabel(visibleIDs: ["b", "day-b", "a"]), "Ayer")
+        XCTAssertEqual(index.floatingLabel(visibleIDs: ["removed", "b"]), "Hoy")
+        XCTAssertNil(index.floatingLabel(visibleIDs: []))
+    }
+
     func testOpeningFollowsLatestEvenBeforeTheFirstLayoutSettles() {
         var viewport = ConversationViewport()
         viewport.endUserScroll(distanceFromBottom: 180)

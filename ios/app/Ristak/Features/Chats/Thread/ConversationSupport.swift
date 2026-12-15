@@ -79,43 +79,39 @@ enum ConversationTimelineItem: Identifiable, Equatable {
     }
 }
 
-/// Grupo de un día del hilo: el separador (etiqueta) como cabecera y sus filas
-/// (mensajes + markers, sin el item `.day`). Alimenta las `Section` del
-/// `LazyVStack(pinnedViews: [.sectionHeaders])` para lograr la fecha flotante
-/// pegajosa de /movil (`.messageDaySeparator { position: sticky; top: 8px }`).
-struct ConversationDayGroup: Identifiable, Equatable {
-    /// Estable: `day-<clave>` (o `day-none` para el grupo sin fecha).
-    let id: String
-    /// Etiqueta del separador ("Hoy", "Ayer", "10 jul"); vacía = sin cabecera.
-    let label: String
-    /// Filas del día en orden ascendente (nunca contiene `.day`).
-    var items: [ConversationTimelineItem]
+/// La fecha flotante vive fuera de las filas que SwiftUI usa para conservar
+/// la posición. El índice se arma una vez por cambio, nunca durante el gesto.
+struct ConversationDayIndex {
+    private struct Entry {
+        let order: Int
+        let floatingLabel: String?
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    init(_ timeline: [ConversationTimelineItem] = []) {
+        entries.reserveCapacity(timeline.count)
+        var current: String?
+        for (order, item) in timeline.enumerated() {
+            if case .day(_, let label) = item {
+                // Si el separador aún está en pantalla, él mismo muestra la fecha.
+                entries[item.id] = Entry(order: order, floatingLabel: nil)
+                current = label
+            } else {
+                entries[item.id] = Entry(order: order, floatingLabel: current)
+            }
+        }
+    }
+
+    func floatingLabel(visibleIDs: [String]) -> String? {
+        visibleIDs.lazy.compactMap { entries[$0] }.min { $0.order < $1.order }?.floatingLabel
+    }
 }
 
 /// Construcción del timeline (doc 04 §6): mensajes + markers ordenados asc,
 /// con separadores de día en la zona horaria del NEGOCIO. Con búsqueda activa
 /// los markers se ocultan y los separadores se recalculan sobre lo filtrado.
 enum ConversationTimelineBuilder {
-    /// Reagrupa el timeline plano en días para la lista con cabeceras pegajosas.
-    /// Conserva ids e items estables (memoria del proyecto: merges
-    /// identity-preserving, sin scroll-jumps). Las filas previas al primer
-    /// separador (fechas inválidas) caen en un grupo sin etiqueta.
-    static func groupByDay(_ timeline: [ConversationTimelineItem]) -> [ConversationDayGroup] {
-        var groups: [ConversationDayGroup] = []
-        for item in timeline {
-            switch item {
-            case .day(let id, let label):
-                groups.append(ConversationDayGroup(id: id, label: label, items: []))
-            case .activity, .message:
-                if groups.isEmpty {
-                    groups.append(ConversationDayGroup(id: "day-none", label: "", items: []))
-                }
-                groups[groups.count - 1].items.append(item)
-            }
-        }
-        return groups
-    }
-
     static func build(
         messages: [ChatMessage],
         markers: [ConversationActivityMarker],
@@ -277,13 +273,8 @@ enum ConversationTimelineBuilder {
 
 // MARK: - Separador de día flotante (cabecera pegajosa)
 
-/// Píldora de fecha que se queda pegada arriba del hilo mientras te desplazas
-/// dentro de ese día y la empuja la del día siguiente (paridad /movil
-/// `.messageDaySeparator { position: sticky; top: 8px }` con `backdrop-filter`).
-///
-/// Se usa como `header` de cada `Section` en un
-/// `LazyVStack(pinnedViews: [.sectionHeaders])`. Flota centrada sobre el
-/// wallpaper, translúcida y sutil.
+/// Se usa en la fila del cambio de día y, cuando esa fila sale por arriba,
+/// en la capa flotante del historial. Ambas tienen las mismas medidas.
 struct StickyDaySeparator: View {
     let label: String
 

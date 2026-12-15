@@ -242,30 +242,17 @@ struct ConversationScreen: View {
     private var messageHistory: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                // Cabeceras de día pegajosas (paridad /movil `position: sticky`):
-                // una `Section` por día cuya cabecera es la píldora de fecha que
-                // flota arriba mientras te desplazas dentro de ese día.
-                LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                // Un destino por fila. Al insertar mensajes, las cabeceras de
+                // Section fijadas también se contaban en el ajuste de posición.
+                LazyVStack(spacing: 0) {
                     if viewModel.timeline.isEmpty {
                         emptyState
                             .padding(.top, 80)
                     } else {
-                        ForEach(dayGroups) { group in
-                            Section {
-                                ForEach(group.items) { item in
-                                    timelineRow(item)
-                                        .frame(minWidth: 0, maxWidth: .infinity)
-                                        .id(item.id)
-                                }
-                                // Respiro inferior del grupo: sumado al inset de
-                                // la siguiente cabecera da ~18 pt entre días
-                                // (paridad `.messageDayGroup + { margin-top:18px }`).
-                                if group.id != dayGroups.last?.id {
-                                    Color.clear.frame(height: 10)
-                                }
-                            } header: {
-                                dayGroupHeader(group)
-                            }
+                        ForEach(viewModel.timeline) { item in
+                            timelineRow(item)
+                                .frame(minWidth: 0, maxWidth: .infinity)
+                                .id(item.id)
                         }
                     }
                 }
@@ -280,6 +267,7 @@ struct ConversationScreen: View {
             .contentMargins(.bottom, 0, for: .scrollContent)
             .background { ChatWallpaperBackground() }
             .scrollPosition($threadPosition)
+            .modifier(FloatingConversationDay(index: viewModel.dayIndex))
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             // SwiftUI conserva el borde al medir burbujas o cambiar el viewport
             // (teclado, compositor, barras) mientras el usuario sigue el final.
@@ -401,15 +389,6 @@ struct ConversationScreen: View {
         viewport.jump(followLatest: followLatest)
     }
 
-    // MARK: - Agrupación por día (cabeceras pegajosas)
-
-    /// Timeline plano reagrupado en días. Ahora se computa UNA vez por cambio real
-    /// de timeline dentro del ViewModel (`rebuildTimeline`), no en cada render del
-    /// body — antes re-agrupaba O(n) todo el hilo en cada flip de scroll/tick/poll.
-    private var dayGroups: [ConversationDayGroup] {
-        viewModel.dayGroups
-    }
-
     /// Orden de SOLO mensajes (sin días ni markers) para la cascada de audios:
     /// un audio encadena con el siguiente si ese siguiente mensaje también lo es.
     private func cascadeEntries(from timeline: [ConversationTimelineItem]) -> [AudioCascadeCoordinator.Entry] {
@@ -422,23 +401,19 @@ struct ConversationScreen: View {
         }
     }
 
-    @ViewBuilder
-    private func dayGroupHeader(_ group: ConversationDayGroup) -> some View {
-        if group.label.isEmpty {
-            // Grupo sin fecha (timestamps inválidos): sin píldora.
-            Color.clear.frame(height: 0)
-        } else {
-            StickyDaySeparator(label: group.label)
-        }
-    }
-
     // MARK: - Filas
 
     @ViewBuilder
     private func timelineRow(_ item: ConversationTimelineItem) -> some View {
         switch item {
         case .day(_, let label):
-            DaySeparatorView(label: label)
+            StickyDaySeparator(label: label)
+                .visualEffect { content, geometry in
+                    let frame = geometry.frame(in: .scrollView)
+                    return content.offset(y: frame.maxY > 0 ? max(0, -frame.minY) : 0)
+                }
+                .padding(.top, item.id == viewModel.timeline.first?.id ? 0 : 10)
+                .zIndex(1)
         case .activity(let marker):
             ActivityMarkerView(marker: marker, formatters: appConfig.formatters)
         case .message(let message):
@@ -690,5 +665,26 @@ struct ConversationScreen: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Info del contacto: \(viewModel.displayName)")
+    }
+}
+
+/// El encabezado cubre el borde sólo cuando salió el separador del día.
+/// La fecha cambia sin alterar el tamaño del contenido ni el scroll.
+private struct FloatingConversationDay: ViewModifier {
+    let index: ConversationDayIndex
+    @State private var visibleIDs: [String] = []
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.01) { ids in
+                visibleIDs = ids
+            }
+            .overlay(alignment: .top) {
+                if let label = index.floatingLabel(visibleIDs: visibleIDs) {
+                    StickyDaySeparator(label: label)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
     }
 }

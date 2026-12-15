@@ -128,10 +128,7 @@ final class ConversationViewModel {
     private(set) var commentContexts: [String: CommentPostContext] = [:]
 
     private(set) var timeline: [ConversationTimelineItem] = []
-    /// Timeline reagrupado por día para la lista con cabeceras pegajosas. Se
-    /// computa UNA vez aquí cada vez que `timeline` cambia (en `rebuildTimeline`),
-    /// para que la vista no re-agrupe O(n) en cada render.
-    private(set) var dayGroups: [ConversationDayGroup] = []
+    private(set) var dayIndex = ConversationDayIndex()
     private(set) var combinedMessages: [ChatMessage] = []
 
     private(set) var hasLoadedOnce = false
@@ -846,7 +843,7 @@ final class ConversationViewModel {
         )
         if items != timeline {
             timeline = items
-            dayGroups = ConversationTimelineBuilder.groupByDay(items)
+            dayIndex = ConversationDayIndex(items)
         }
     }
 
