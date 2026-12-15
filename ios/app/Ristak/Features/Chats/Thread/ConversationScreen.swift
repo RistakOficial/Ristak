@@ -358,13 +358,6 @@ struct ConversationScreen: View {
                         .allowsHitTesting(false)
                 }
             }
-            .overlay(alignment: .top) {
-                if viewModel.isShowingCachedData && viewModel.loadErrorMessage != nil {
-                    CacheRefreshPillRow()
-                        .padding(.vertical, RistakTheme.Spacing.xs)
-                        .allowsHitTesting(false)
-                }
-            }
             .conversationScrollToBottomControl(
                 isVisible: !isAtLatest && (!viewport.followsLatest || isReturningToLatest),
                 onJumpStarted: {
@@ -667,7 +660,11 @@ struct ConversationScreen: View {
     }
 
     private var headerButton: some View {
-        Button {
+        // El aviso de la copia local comparte el subtítulo del contacto. Una
+        // segunda píldora sobre el historial taparía la fecha y las burbujas.
+        let savedCopy = viewModel.isShowingCachedData && viewModel.loadErrorMessage != nil
+        let detail = savedCopy ? "Copia guardada" : viewModel.headerDetail
+        return Button {
             showsContactInfo = true
         } label: {
             HStack(spacing: RistakTheme.Spacing.xs) {
@@ -682,8 +679,8 @@ struct ConversationScreen: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(RistakTheme.textPrimary)
                         .lineLimit(1)
-                    if !viewModel.headerDetail.isEmpty {
-                        Text(viewModel.headerDetail)
+                    if !detail.isEmpty {
+                        Text(detail)
                             .font(.caption2)
                             .foregroundStyle(RistakTheme.textDim)
                             .lineLimit(1)
@@ -693,6 +690,7 @@ struct ConversationScreen: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Info del contacto: \(viewModel.displayName)")
+        .accessibilityValue(savedCopy ? "Mostrando información guardada" : detail)
     }
 }
 

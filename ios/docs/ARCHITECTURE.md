@@ -165,6 +165,8 @@ reciben los datos y se agrupa el cambio visual. Justo antes de aplicar las
 filas se mide la burbuja en la ventana. Durante el ajuste de la lista se
 compensa sólo la diferencia de altura que quede tras el desplazamiento nativo.
 Un nuevo gesto o un salto explícito cancela esa corrección.
+Cuando falla la actualización de una copia local, el subtítulo del contacto
+indica «Copia guardada» para dejar libre la fecha y el texto del historial.
 El modelo sólo pide bajar al enviar un mensaje propio.
 Insertar una página nunca ordena volver al primer mensaje que existía al
 pedirla. La flecha y las citas usan la misma posición de scroll para que un
