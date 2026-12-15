@@ -27,10 +27,22 @@ final class ConversationHistoryPagingTests: XCTestCase {
             messages: [messages[1], messages[3]], writePermit: nil, verifiedEmpty: false
         ), reset: true)
         XCTAssertEqual(thread.serverMessages.map(\.id), ["m0", "m1", "m3"])
+        var corrected = messages[0]
+        corrected.text = "Versión confirmada"
+        XCTAssertFalse(thread.applyOlderPage([corrected], contexts: [:]))
+        XCTAssertEqual(thread.serverMessages.first?.text, corrected.text)
         thread.applyRecentPage(.init(
             events: [], messages: [], writePermit: nil, verifiedEmpty: true
         ), reset: false)
         XCTAssertTrue(thread.serverMessages.isEmpty)
+        XCTAssertFalse(thread.hasOlderMessages)
+        thread.restoreThreadCache(ifCurrent: cache.namespaceToken())
+        thread.applyRecentPage(.init(
+            events: Array(repeating: event, count: JourneyService.defaultMessageLimit),
+            messages: [messages[1], messages[3]], writePermit: nil, verifiedEmpty: false
+        ), reset: true)
+        XCTAssertFalse(thread.applyOlderPage([], contexts: [:]))
+        XCTAssertEqual(thread.serverMessages.map(\.id), ["m1", "m3"])
         XCTAssertFalse(thread.hasOlderMessages)
     }
 

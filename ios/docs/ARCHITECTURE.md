@@ -166,8 +166,9 @@ el cursor hasta un máximo de tres consultas. La primera cita o pago visible
 es independiente de ese avance. Sólo las consultas recientes con permiso de
 escritura actualizan el respaldo de los últimos mensajes. Si la primera página
 está completa y su primer mensaje existe en la copia local, se conserva el
-tramo anterior a ese mensaje. La red sustituye todo el tramo cubierto y un
-vacío confirmado sigue retirando la copia.
+tramo anterior a ese mensaje de forma provisional. Esas filas quedan fuera
+del respaldo y al paginar se sustituyen por la versión del servidor, incluidas
+las eliminaciones. Un vacío confirmado sigue retirando la copia.
 
 El registro push arranca en paralelo con `AppConfigStore` y se repite unicamente si al
 terminar cambio el filtro de calendarios.

@@ -116,6 +116,9 @@ final class ConversationViewModel {
     // MARK: Estado del hilo
 
     private(set) var serverMessages: [ChatMessage] = []
+    /// Filas que quedan visibles antes del borde recién validado. La página
+    /// de historial tiene prioridad sobre ellas, incluso si viene vacía.
+    @ObservationIgnored private var provisionalHistoryIDs: Set<String> = []
     private(set) var optimisticMessages: [ChatMessage] = []
     /// Filas del servidor ya absorbidas por un globo optimista estable. Se
     /// excluyen del combinado para no pintar dos veces el mismo envío.
@@ -497,6 +500,7 @@ final class ConversationViewModel {
         )
         let merged: [ChatMessage]
         if replacesPrevious {
+            provisionalHistoryIDs.removeAll()
             historyCursor = JourneyService.nextHistoryCursor(in: recent.events)
             hasOlderMessages = historyCursor != nil
             // Si entraron mensajes desde la última apertura, el límite de la
@@ -505,11 +509,16 @@ final class ConversationViewModel {
             // de la página manda la red, también si faltan filas eliminadas.
             if isShowingCachedData, hasOlderMessages, let first = recent.messages.first,
                let boundary = serverMessages.firstIndex(where: { $0.id == first.id }), boundary > 0 {
-                merged = ChatJourneyParser.mergeById(Array(serverMessages[..<boundary]) + recent.messages)
+                let prefix = serverMessages[..<boundary]
+                provisionalHistoryIDs = Set(prefix.map(\.id)).subtracting(recent.messages.map(\.id))
+                merged = ChatJourneyParser.mergeById(Array(prefix) + recent.messages)
             } else {
                 merged = recent.messages
             }
         } else {
+            if !provisionalHistoryIDs.isEmpty {
+                provisionalHistoryIDs.subtract(recent.messages.map(\.id))
+            }
             merged = ChatJourneyParser.mergeById(serverMessages + recent.messages)
             freshContexts.merge(commentContexts) { fresh, _ in fresh }
         }
@@ -641,7 +650,10 @@ final class ConversationViewModel {
             // Una página antigua no puede adelantar la versión del respaldo
             // y descartar la respuesta reciente que aún está en vuelo.
             if let cacheWritePermit {
-                ChatThreadSnapshotCache.save(serverMessages, contactID: contactID, using: cacheWritePermit)
+                let confirmed = provisionalHistoryIDs.isEmpty ? messages : messages.filter {
+                    !provisionalHistoryIDs.contains($0.id)
+                }
+                ChatThreadSnapshotCache.save(confirmed, contactID: contactID, using: cacheWritePermit)
             }
         }
         if contextsChanged {
@@ -872,10 +884,12 @@ final class ConversationViewModel {
                 guard isCurrentThread(generation), !Task.isCancelled, !accessDenied,
                       historyCursor == cursor else { return }
 
-                historyCursor = JourneyService.nextHistoryCursor(in: events, preceding: cursor)
-                hasOlderMessages = historyCursor != nil
                 let older = ChatJourneyParser.buildMessages(contactId: contactID, events: events, appBaseURL: appBaseURL)
-                if applyOlderPage(older, contexts: ConversationTimelineBuilder.buildCommentContexts(from: events)) {
+                if applyOlderPage(
+                    older,
+                    contexts: ConversationTimelineBuilder.buildCommentContexts(from: events),
+                    nextCursor: JourneyService.nextHistoryCursor(in: events, preceding: cursor)
+                ) {
                     return
                 }
                 guard let next = historyCursor else { return }
@@ -890,10 +904,29 @@ final class ConversationViewModel {
     /// La primera fila puede ser una cita anterior a todas las páginas de
     /// mensajes. Sólo seguimos buscando si el merge no añadió ninguna burbuja
     /// (duplicados o reacciones absorbidas). La posición pertenece a la vista.
-    func applyOlderPage(_ older: [ChatMessage], contexts: [String: CommentPostContext]) -> Bool {
-        guard !older.isEmpty else { return false }
+    func applyOlderPage(
+        _ older: [ChatMessage],
+        contexts: [String: CommentPostContext],
+        nextCursor: JourneyService.ConversationCursor? = nil
+    ) -> Bool {
+        historyCursor = nextCursor
+        hasOlderMessages = nextCursor != nil
+        guard !older.isEmpty || (!hasOlderMessages && !provisionalHistoryIDs.isEmpty) else { return false }
         let knownIDs = Set(serverMessages.map(\.id))
-        let merged = JourneyService.mergeOlderPage(existing: serverMessages, older: older)
+        var existing = serverMessages
+        if !provisionalHistoryIDs.isEmpty {
+            // Si esta página todavía corta el tramo guardado, conserva sólo
+            // las filas anteriores al nuevo borde común.
+            var remaining: Set<String> = []
+            if hasOlderMessages, let first = older.first,
+               let boundary = existing.firstIndex(where: { $0.id == first.id }) {
+                remaining = provisionalHistoryIDs.intersection(existing[..<boundary].map(\.id))
+                remaining.subtract(older.map(\.id))
+            }
+            existing.removeAll { provisionalHistoryIDs.contains($0.id) && !remaining.contains($0.id) }
+            provisionalHistoryIDs = remaining
+        }
+        let merged = JourneyService.mergeOlderPage(existing: existing, older: older)
         let addedMessages = merged.contains { !knownIDs.contains($0.id) }
         let mergedContexts = contexts.merging(commentContexts) { _, current in current }
         applyServerMessages(merged, contexts: mergedContexts, cacheWritePermit: nil)
