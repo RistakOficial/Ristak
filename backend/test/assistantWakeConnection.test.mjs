@@ -2,6 +2,9 @@ import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import express from 'express'
+import apiAccessRoutes from '../src/routes/apiAccess.routes.js'
+import { generateToken, generatePersistentSupportToken } from '../src/utils/auth.js'
 import { databaseReady, db, setAppConfig } from '../src/config/database.js'
 import { initializeMasterKey, encrypt } from '../src/utils/encryption.js'
 import { callRegisteredMcpTool, listMcpToolDefinitions } from '../src/mcp/toolRegistry.js'
@@ -25,7 +28,7 @@ async function actor(role = 'admin') {
   const userId = (await db.run(
     "INSERT INTO users(username,email,password_hash,role,is_active) VALUES (?,?,'unused',?,1)",
     [email,email,role])).lastID
-  const clientId = randomUUID(), grantId = randomUUID()
+  const clientId = randomUUID(), grantId = 'grant_' + randomUUID()
   await db.run('INSERT INTO oauth_clients(client_id,client_name,redirect_uris) VALUES (?,?,?)',
     [clientId, 'test', '[]'])
   await db.run("INSERT INTO oauth_grants(grant_id,user_id,client_id,scope,resource) VALUES (?,?,?,'ristak.read ristak.write','test')",
@@ -101,4 +104,54 @@ test('alternate recipient requires proof; codes are hashed, failed attempts pers
   await setAppConfig('email_smtp_config',{...smtp,username:'different@gmail.com',fromEmail:'different@gmail.com'})
   await reconcileAssistantWakeMailbox()
   assert.equal(await getActiveAssistantWakeConnection(status.connectionId),null)
+})
+
+
+test('Developers panel signed-in HTTP routes are grant-scoped and reject delegated/unknown sessions', async () => {
+  await setAppConfig('email_smtp_config',smtp)
+  const app = express()
+  app.use(express.json())
+  app.use('/api/api-access',apiAccessRoutes)
+  const server = await new Promise(resolve => {
+    const listener = app.listen(0,'127.0.0.1',() => resolve(listener))
+  })
+  const root = 'http://127.0.0.1:' + server.address().port + '/api/api-access/mcp/connections/'
+  const session = actor => generateToken({userId:actor.user.id,tokenVersion:0})
+  const request = async (path, token, body) => {
+    const response = await fetch(root + path, {
+      method:body === undefined ? 'GET' : 'POST',
+      headers:{...(token ? {Authorization:'Bearer ' + token} : {}),...(body === undefined ? {} : {'Content-Type':'application/json'})},
+      ...(body === undefined ? {} : {body:JSON.stringify(body)})
+    })
+    return {status:response.status,body:await response.json()}
+  }
+  const path = owner.grant.id + '/wake'
+  try {
+    assert.equal((await request(path,null)).status,401)
+    assert.equal((await request(path,'ristak_live_not_a_web_session')).status,401)
+    assert.equal((await request(path,session(another))).status,404)
+    assert.equal((await request(path+'/connect',session(another),{authorizeWakeSignals:true})).status,404)
+    assert.equal((await request(path,generatePersistentSupportToken({userId:owner.user.id}))).status,403)
+    assert.equal((await request(path,session(await actor('employee')))).status,403)
+    assert.equal((await request(path,session(owner))).status,200)
+    assert.equal((await request(path+'/connect',session(owner),{authorizeWakeSignals:true,recipient:'attacker@gmail.com'})).status,400)
+    assert.equal((await request(path+'/connect',session(owner),{})).status,400)
+    const connected = await request(path+'/connect',session(owner),{authorizeWakeSignals:true})
+    assert.equal(connected.status,200)
+    assert.equal(connected.body.recipient,mailbox)
+    assert.equal(connected.body.connected,true)
+    const status = await request(path,session(owner))
+    assert.equal(status.status,200)
+    assert.equal(status.body.connectionId,connected.body.connectionId)
+    assert.ok(status.body.delivery)
+    const queued = await request(path+'/test',session(owner),{})
+    assert.equal(queued.status,200)
+    assert.equal(queued.body.queued,true)
+    assert.equal((await request(path+'/disconnect',session(owner),{})).body.connected,false)
+    assert.equal((await request(path,session(owner))).body.connected,false)
+    await db.run('UPDATE oauth_grants SET revoked_at=CURRENT_TIMESTAMP WHERE grant_id=?',[owner.grant.id])
+    assert.equal((await request(path,session(owner))).status,404)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
 })

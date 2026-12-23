@@ -1327,10 +1327,19 @@ const integrationTools = [
     scope: 'ristak.read',
     risk: 'low',
     inputSchema: schema(),
-    async execute() {
+    async execute(context = {}) {
+      // Es un selector de UI, no un token: la página requiere sesión del dueño
+      // y vuelve a autorizar el grant. Abrirla no conecta ni envía nada.
+      const grantId = context.grant?.id || context.mcpUser?.grantId || ''
+      const ownerSettingsPath = !context.supportDelegation && context.user?.role === 'admin' &&
+        /^grant_[A-Za-z0-9_-]{20,}$/.test(grantId)
+        ? '/settings/developers?assistantGrant=' + encodeURIComponent(grantId)
+        : null
       return {
         success: true,
         data: {
+          ...(ownerSettingsPath ? { assistantWake: { ownerSettingsPath,
+            description: 'Pantalla autenticada para configurar y probar únicamente los avisos de esta conexión OAuth. Abrir el enlace no concede permisos ni envía correos.' } } : {}),
           durableMechanisms: [
             { capability: 'mcp_assistant_wake_connect', continuesAs: 'cola de señales sin datos de clientes para conexiones autorizadas; requiere un disparador de correo en el asistente' },
             { capability: 'chat_schedule_message', continuesAs: 'job de mensajes programados' },

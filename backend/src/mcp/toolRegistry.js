@@ -407,7 +407,6 @@ const assistantWakeTools = [
 }))
 
 const controlToolSpecs = [
-  ...assistantWakeTools,
   Object.freeze({
     name: 'mcp_search_capabilities',
     title: 'Buscar capacidades de Ristak',
@@ -521,6 +520,7 @@ const MCP_DISABLED_TOOL_NAMES = new Set([
 
 const allSpecs = Object.freeze([
   ...controlToolSpecs,
+  ...assistantWakeTools,
   ...domainToolSpecs,
   ...siteToolSpecs,
   ...extendedToolSpecs,

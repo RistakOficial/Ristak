@@ -8,7 +8,13 @@ import {
   getMcpAccessStatus,
   listMcpAudit,
   listMcpConnections,
-  revokeMcpConnection
+  revokeMcpConnection,
+  getMcpConnectionWake,
+  connectMcpConnectionWake,
+  disconnectMcpConnectionWake,
+  testMcpConnectionWake,
+  requestMcpConnectionWakeVerification,
+  confirmMcpConnectionWakeVerification
 } from '../controllers/oauthConnectionsController.js'
 import { requireAuth } from '../middleware/authMiddleware.js'
 import { requireFeature } from '../middleware/licenseMiddleware.js'
@@ -26,6 +32,12 @@ router.delete('/token', revokeApiToken)
 router.get('/mcp/status', getMcpAccessStatus)
 router.get('/mcp/connections', listMcpConnections)
 router.get('/mcp/audit', listMcpAudit)
+router.get('/mcp/connections/:id/wake', getMcpConnectionWake)
+router.post('/mcp/connections/:id/wake/connect', connectMcpConnectionWake)
+router.post('/mcp/connections/:id/wake/test', testMcpConnectionWake)
+router.post('/mcp/connections/:id/wake/disconnect', disconnectMcpConnectionWake)
+router.post('/mcp/connections/:id/wake/verify-request', requestMcpConnectionWakeVerification)
+router.post('/mcp/connections/:id/wake/verify-confirm', confirmMcpConnectionWakeVerification)
 router.delete('/mcp/connections/:id', revokeMcpConnection)
 
 export default router

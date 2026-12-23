@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, BookOpen, CheckCircle2, Copy, Network, RefreshCw, ShieldCheck, Unplug } from 'lucide-react'
-import { Button, SegmentTabs, Table } from '@/components/common'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, Bell, BookOpen, CheckCircle2, Copy, Network, RefreshCw, ShieldCheck, Unplug } from 'lucide-react'
+import { Button, Loading, Modal, SegmentTabs, Table } from '@/components/common'
 import type { Column, SegmentTab } from '@/components/common'
 import { Badge } from '@/components/common/Badge'
 import { useNotification } from '@/contexts/NotificationContext'
@@ -316,6 +316,8 @@ export const McpAccessPanel: React.FC<McpAccessPanelProps> = ({
   const [isAuditOpen, setIsAuditOpen] = useState(false)
   const [isLoadingAudit, setIsLoadingAudit] = useState(false)
   const [auditError, setAuditError] = useState('')
+  const [wakeConnection, setWakeConnection] = useState<McpConnection | null>(null)
+  const openedRequestedGrant = useRef('')
 
   const auditUrl = safeSameOriginUrl(status?.auditUrl || '', origin)
   const domains = status?.domains.length ? status.domains : MCP_FALLBACK_DOMAINS
@@ -464,6 +466,15 @@ export const McpAccessPanel: React.FC<McpAccessPanelProps> = ({
     void loadAccess()
   }, [loadAccess])
 
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get('assistantGrant') || ''
+    if (!requested || requested === openedRequestedGrant.current || isLoading) return
+    const match = connections.find(connection => connection.id === requested && isActiveConnection(connection))
+    if (!match) return
+    openedRequestedGrant.current = requested
+    setWakeConnection(match)
+  }, [connections, isLoading])
+
   const loadAudit = useCallback(async () => {
     if (!auditUrl) return
     setIsLoadingAudit(true)
@@ -574,6 +585,19 @@ export const McpAccessPanel: React.FC<McpAccessPanelProps> = ({
         const active = !['revoked', 'expired', 'inactive'].includes(connection.status.toLowerCase())
         return <Badge variant={active ? 'success' : 'neutral'}>{active ? 'Activa' : 'Inactiva'}</Badge>
       }
+    },
+    {
+      key: 'wake',
+      header: 'Avisos de mensajes',
+      searchable: false,
+      render: (_value, connection) => (
+        <Button variant="secondary" size="sm" disabled={!isActiveConnection(connection)}
+          aria-label={`Configurar avisos de ${connection.clientName} (${connection.id.slice(-8)})`}
+          onClick={() => setWakeConnection(connection)}>
+          <Bell size={15} />
+          Configurar
+        </Button>
+      )
     },
     {
       key: 'actions',
@@ -779,7 +803,7 @@ export const McpAccessPanel: React.FC<McpAccessPanelProps> = ({
         <div className={styles.mcpSubsectionHeader}>
           <div>
             <h3>Conexiones autorizadas</h3>
-            <p>Revoca cualquier cliente que ya no deba entrar. El acceso se corta de inmediato.</p>
+            <p>Configura avisos de mensajes nuevos para cada asistente o revoca cualquier cliente que ya no deba entrar.</p>
           </div>
           {auditUrl && (
             <Button variant="secondary" size="sm" onClick={toggleAudit}>
@@ -804,6 +828,11 @@ export const McpAccessPanel: React.FC<McpAccessPanelProps> = ({
           </p>
         )}
       </div>
+
+      {wakeConnection && (
+        <AssistantWakePanel key={wakeConnection.id} connection={wakeConnection}
+          onCopy={onCopy} onClose={() => setWakeConnection(null)} />
+      )}
 
       {isAuditOpen && auditUrl && (
         <div className={styles.mcpSubsection}>
@@ -846,11 +875,184 @@ interface ReadonlyMcpFieldProps {
   onCopy: () => void
 }
 
+const isActiveConnection = (connection: McpConnection) => !['revoked', 'expired', 'inactive'].includes(connection.status.toLowerCase())
+
+type AssistantWakeStatus = {
+  connected: boolean
+  available: boolean
+  eligibleMailbox?: string
+  recipient?: string
+  sender?: string
+  subject?: string
+  reason?: string
+  alternateGmailVerificationAvailable?: boolean
+  delivery?: { pending?: number; accepted?: number; failed?: number; expired?: number }
+}
+
+function AssistantWakePanel({ connection, onClose, onCopy }: {
+  connection: McpConnection
+  onClose: () => void
+  onCopy: McpAccessPanelProps['onCopy']
+}) {
+  const { showToast, showConfirm } = useNotification()
+  const [status, setStatus] = useState<AssistantWakeStatus | null>(null)
+  const [busy, setBusy] = useState('load')
+  const [error, setError] = useState('')
+  const [testQueued, setTestQueued] = useState(false)
+  const [showAlternate, setShowAlternate] = useState(false)
+  const [alternateRecipient, setAlternateRecipient] = useState('')
+  const [verificationCode, setVerificationCode] = useState('')
+  const [codeSent, setCodeSent] = useState(false)
+  const basePath = `/api/api-access/mcp/connections/${encodeURIComponent(connection.id)}/wake`
+  const read = useCallback(async (): Promise<AssistantWakeStatus> => {
+    const response = await fetch(apiUrl(basePath), { headers: authHeaders() })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok || data.success === false) throw new Error(data.error || 'No se pudo consultar el estado de los avisos.')
+    return data
+  }, [basePath])
+  const refresh = useCallback(async () => {
+    setBusy('load')
+    setError('')
+    try { setStatus(await read()) }
+    catch (err) { setError(err instanceof Error ? err.message : 'No se pudo consultar el estado.') }
+    finally { setBusy('') }
+  }, [read])
+  useEffect(() => { void refresh() }, [refresh])
+
+  const act = async (action: 'connect' | 'test' | 'disconnect'): Promise<boolean> => {
+    if (busy) return false
+    setBusy(action)
+    setError('')
+    try {
+      const response = await fetch(apiUrl(`${basePath}/${action}`), {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify(action === 'connect' ? { authorizeWakeSignals: true } : {})
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok || data.success === false) throw new Error(data.error || 'No se pudo completar la operación.')
+      if (action === 'test') {
+        setTestQueued(true)
+        showToast('success', 'Señal en cola', 'Verifica que tu asistente reciba el aviso y ejecute la automatización.')
+      } else if (action === 'disconnect') {
+        setTestQueued(false)
+      }
+      try { setStatus(await read()) }
+      catch { setStatus(null); setError('La petición se completó, pero falta consultar el estado actualizado. Pulsa Actualizar estado.') }
+      return true
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo completar la operación.')
+      return false
+    } finally { setBusy('') }
+  }
+
+  const verify = async (confirm: boolean) => {
+    if (busy) return
+    setBusy(confirm ? 'verify-confirm' : 'verify-request')
+    setError('')
+    try {
+      const response = await fetch(apiUrl(`${basePath}/${confirm ? 'verify-confirm' : 'verify-request'}`), {
+        method: 'POST', headers: authHeaders(),
+        body: JSON.stringify(confirm
+          ? { verificationSecret: verificationCode, authorizeWakeSignals: true }
+          : { recipient: alternateRecipient.trim(), authorizeVerification: true })
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok || data.success === false) throw new Error(data.error || 'No se pudo verificar el buzón.')
+      if (confirm) {
+        setShowAlternate(false)
+        setCodeSent(false)
+        setVerificationCode('')
+        setAlternateRecipient('')
+        setTestQueued(false)
+        try { setStatus(await read()) }
+        catch { setStatus(null); setError('Se confirmó la solicitud. Actualiza el estado para ver los nuevos datos del filtro.') }
+      } else setCodeSent(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo verificar el buzón.')
+    } finally { setBusy('') }
+  }
+
+  const disconnect = () => showConfirm('Desconectar avisos',
+    'Se detendrán las señales de esta conexión. La autorización MCP se mantiene activa. Al reconectar tendrás que actualizar el filtro de correo.',
+    () => act('disconnect'), 'Desconectar', 'Cancelar', undefined, { typeToConfirm: 'DESCONECTAR' })
+
+  return (
+    <Modal isOpen onClose={onClose} title="Avisos de mensajes nuevos" subtitle={`${connection.clientName} · ${connection.id.slice(-8)}`}
+      type="custom" size="lg" fitContent closeOnBackdropClick={!busy} closeOnEscape={!busy}>
+      {busy === 'load' && !status ? <Loading compact /> : (
+        <div className={styles.mcpClientSetup}>
+          <p className={styles.mcpMutedText}>Ristak puede enviar a tu buzón una señal por mensajes entrantes de WhatsApp, Messenger e Instagram. No incluye contenido de conversaciones, nombres ni números de tus contactos.</p>
+          {error && <p role="alert" className={styles.mcpStatusMessage}>{error}</p>}
+          {status && (status.connected ? (
+            <>
+              <div className={styles.mcpScopeList}><Badge variant="success">Avisos conectados</Badge></div>
+              <p className={styles.mcpMutedText}>En tu asistente, crea una automatización para correo entrante usando el remitente y el asunto exactos de abajo. El aviso no da permisos nuevos ni demuestra que tu asistente haya despertado. Necesita admitir ese disparador.</p>
+              {status.recipient && <ReadonlyMcpField label="Buzón que recibe los avisos" value={status.recipient} onCopy={() => onCopy(status.recipient!, 'Buzón receptor')} />}
+              {status.sender && <ReadonlyMcpField label="Remitente exacto" value={status.sender} onCopy={() => onCopy(status.sender!, 'Remitente')} />}
+              {status.subject && <ReadonlyMcpField label="Asunto exacto" value={status.subject} onCopy={() => onCopy(status.subject!, 'Asunto')} />}
+              {status.delivery && <p className={styles.mcpMutedText}>En cola: {status.delivery.pending ?? 0} · Aceptados por correo: {status.delivery.accepted ?? 0} · Fallidos: {status.delivery.failed ?? 0} · Expirados: {status.delivery.expired ?? 0}</p>}
+              {testQueued && <p className={styles.mcpMutedText} role="status">Señal de prueba encolada. Confirma la recepción y ejecución en tu asistente.</p>}
+              <div className={styles.developerActions}>
+                <Button variant="primary" loading={busy === 'test'} disabled={Boolean(busy)} onClick={() => void act('test')}>Enviar señal de prueba</Button>
+                <Button variant="secondary" disabled={Boolean(busy)} onClick={disconnect}>Desconectar avisos</Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className={styles.mcpScopeList}><Badge variant="neutral">Avisos sin conectar</Badge></div>
+              {status.eligibleMailbox ? (
+                <>
+                  <ReadonlyMcpField label="Buzón Gmail o Google Workspace verificado" value={status.eligibleMailbox} onCopy={() => onCopy(status.eligibleMailbox!, 'Buzón')} />
+                  <p className={styles.mcpMutedText}>Al autorizar, permites que Ristak envíe señales automáticas sin datos de contactos a este buzón. Solo se vincularán a la conexión seleccionada.</p>
+                  <div className={styles.developerActions}><Button variant="primary" loading={busy === 'connect'} disabled={Boolean(busy)} onClick={() => void act('connect')}>Autorizar y conectar avisos</Button></div>
+                </>
+              ) : <p className={styles.mcpMutedText}>Configura y verifica tu buzón Gmail o Google Workspace en Configuración &gt; Correos antes de conectar los avisos.</p>}
+            </>
+          ))}
+          {status?.alternateGmailVerificationAvailable && (
+            <div className={styles.mcpClientSetup}>
+              {!showAlternate ? <div className={styles.developerActions}><Button variant="secondary" disabled={Boolean(busy)} onClick={() => setShowAlternate(true)}>Usar otro buzón Gmail</Button></div> : (
+                <>
+                  <p className={styles.mcpMutedText}>Verifica un buzón Gmail al que tengas acceso. Enviaremos un código de verificación. Si cambias el receptor, deberás actualizar el filtro exacto del asistente.</p>
+                  <label className={styles.developerReadonlyField}>Correo Gmail
+                    <input type="email" value={alternateRecipient} aria-label="Correo Gmail alternativo" autoComplete="off"
+                      disabled={codeSent || Boolean(busy)} onChange={event => setAlternateRecipient(event.target.value)} />
+                  </label>
+                  {!codeSent ? <div className={styles.developerActions}>
+                    <Button variant="primary" disabled={Boolean(busy) || !/^[^@\s]+@(?:gmail|googlemail)\.com$/i.test(alternateRecipient.trim())}
+                      loading={busy === 'verify-request'} onClick={() => void verify(false)}>Enviar código</Button>
+                  </div> : (
+                    <>
+                      <p role="status" className={styles.mcpMutedText}>Código solicitado para {alternateRecipient.trim()}. Consúltalo en el buzón.</p>
+                      <label className={styles.developerReadonlyField}>Código de verificación
+                        <input type="text" aria-label="Código de verificación" inputMode="numeric" autoComplete="one-time-code" maxLength={8}
+                          value={verificationCode} disabled={Boolean(busy)} onChange={event => setVerificationCode(event.target.value.replace(/\D/g, ''))} />
+                      </label>
+                      <p className={styles.mcpMutedText}>Al verificar y conectar, autorizas las señales sin datos de contactos hacia el nuevo buzón.</p>
+                      <div className={styles.developerActions}><Button variant="primary" disabled={Boolean(busy) || !/^\d{8}$/.test(verificationCode)}
+                        loading={busy === 'verify-confirm'} onClick={() => void verify(true)}>Verificar y conectar</Button></div>
+                    </>
+                  )}
+                  <div className={styles.developerActions}><Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => {setShowAlternate(false); setCodeSent(false); setAlternateRecipient(''); setVerificationCode('')}}>Cancelar cambio de buzón</Button></div>
+                </>
+              )}
+            </div>
+          )}
+          <div className={styles.developerActions}>
+            <Button variant="secondary" size="sm" loading={busy === 'load'} disabled={Boolean(busy)} onClick={() => void refresh()}><RefreshCw size={16} /> Actualizar estado</Button>
+            <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={onClose}>Cerrar</Button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
 const ReadonlyMcpField: React.FC<ReadonlyMcpFieldProps> = ({ label, value, onCopy }) => (
   <div className={styles.developerReadonlyField}>
     <label>{label}</label>
     <div>
-      <input type="text" value={value} readOnly />
+      <input type="text" aria-label={label} value={value} readOnly />
       <Button variant="secondary" onClick={onCopy} className={styles.developerCopyButton}>
         <Copy size={16} />
         Copiar

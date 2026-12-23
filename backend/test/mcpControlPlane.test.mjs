@@ -795,6 +795,10 @@ test('avisos asistente MCP: autorización OAuth real, filtro exacto, prueba en c
     assert.equal(denied.payload.result.isError, true)
     assert.equal(denied.payload.result.structuredContent.code, 'admin_required')
 
+    const continuity = result(await call(ownerToken, 'mcp_runtime_continuity'))
+    assert.match(continuity.data.assistantWake.ownerSettingsPath, /^\/settings\/developers\?assistantGrant=grant_[A-Za-z0-9_-]{20,}$/)
+    const discovery = result(await call(ownerToken, 'mcp_search_capabilities', { query: 'mcp_assistant_wake_connect', domain: 'settings_api_access', limit: 50 }))
+    assert.ok(discovery.tools.some(tool => tool.name === 'mcp_assistant_wake_connect'))
     const status = result(await call(ownerToken, 'mcp_assistant_wake_status'))
     assert.equal(status.connected, false)
     assert.equal(status.eligibleMailbox, mailbox)

@@ -1,4 +1,8 @@
-import { removeAssistantWakeForGrant } from '../services/assistantWakeConnectionService.js'
+import {
+  removeAssistantWakeForGrant, getAssistantWakeStatus, connectAssistantWake,
+  disconnectAssistantWake, testAssistantWake, requestAssistantWakeChallenge,
+  confirmAssistantWakeChallenge
+} from '../services/assistantWakeConnectionService.js'
 import { logger } from '../utils/logger.js'
 import {
   MCP_SCOPE_VALUES,
@@ -166,3 +170,62 @@ export async function revokeMcpConnection(req, res) {
     })
   }
 }
+
+// Las rutas del panel Developers usan la sesión web local (Bearer JWT), no
+// aceptan un API token/OAuth token ni una sesión delegada de soporte. El ID
+// recibido es sólo el selector de una autorización existente del usuario.
+async function getWakeSessionContext(req) {
+  if (req.user?.supportAccess === true || req.supportDelegation || req.mcpUser || !req.user?.userId || req.user.role !== 'admin') {
+    throw Object.assign(new Error('Se requiere la sesión personal de un administrador.'), {
+      status: 403, code: 'assistant_wake_owner_session_required'
+    })
+  }
+  const grantId = String(req.params.id || '').trim()
+  const missing = () => Object.assign(new Error('Conexión no encontrada.'), {
+    status: 404, code: 'assistant_wake_grant_not_found'
+  })
+  if (!/^grant_[A-Za-z0-9_-]{20,}$/.test(grantId)) throw missing()
+  const grant = await db.get(`
+    SELECT g.grant_id, g.version FROM oauth_grants g
+    JOIN oauth_clients c ON c.client_id = g.client_id
+    WHERE g.grant_id = ? AND g.user_id = ?
+      AND g.revoked_at IS NULL AND c.revoked_at IS NULL
+  `, [grantId, req.user.userId])
+  if (!grant) throw missing()
+  // checkActor vuelve a evaluar permisos, versión, vigencia y licencia en DB.
+  return { user: req.user, grant: { id: grant.grant_id, version: Number(grant.version) }, license: req.license || null }
+}
+
+function wakePanelHandler(operation, allowedBodyKeys = []) {
+  return async function handleWakePanel(req, res) {
+    res.set('Cache-Control', 'no-store')
+    try {
+      const context = await getWakeSessionContext(req)
+      const body = req.body ?? {}
+      if (typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(key => !allowedBodyKeys.includes(key))) {
+        return res.status(400).json({ success: false, code: 'assistant_wake_invalid_input', error: 'Parámetros no válidos.' })
+      }
+      const result = await operation(context, body)
+      res.json(result)
+    } catch (error) {
+      const status = Number(error.status)
+      if (status >= 400 && status <= 499) {
+        return res.status(status).json({ success: false, code: error.code || 'assistant_wake_error', error: error.message })
+      }
+      // No registrar el cuerpo ni un posible error del proveedor con código.
+      logger.warn('No se pudo completar la operación de avisos para el asistente.')
+      res.status(status === 502 ? 502 : 500).json({
+        success: false, code: error.code || 'assistant_wake_error',
+        error: status === 502 ? 'No se pudo confirmar el envío por correo.' : 'No se pudo completar la operación de avisos.'
+      })
+    }
+  }
+}
+
+export const getMcpConnectionWake = wakePanelHandler(getAssistantWakeStatus)
+export const connectMcpConnectionWake = wakePanelHandler(connectAssistantWake, ['authorizeWakeSignals'])
+export const disconnectMcpConnectionWake = wakePanelHandler(disconnectAssistantWake)
+export const testMcpConnectionWake = wakePanelHandler(testAssistantWake)
+export const requestMcpConnectionWakeVerification = wakePanelHandler(requestAssistantWakeChallenge, ['recipient','authorizeVerification'])
+export const confirmMcpConnectionWakeVerification = wakePanelHandler(confirmAssistantWakeChallenge, ['verificationSecret','authorizeWakeSignals'])

@@ -84,7 +84,7 @@ async function checkActor(database, context) {
     JOIN oauth_clients c ON c.client_id = g.client_id
     WHERE g.grant_id = ? AND g.user_id = ?
   `, [actor.grantId, actor.userId])
-  if (!actorAllowed(row) || !await licensed(row)) {
+  if (!actorAllowed(row) || (context?.grant?.version != null && Number(context.grant.version) !== Number(row?.version)) || !await licensed(row)) {
     throw failure('assistant_wake_grant_inactive', 'La conexión no cuenta con permisos válidos de administración y chat.')
   }
   return { ...actor, version: Number(row.version) }

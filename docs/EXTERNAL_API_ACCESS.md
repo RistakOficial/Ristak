@@ -446,7 +446,12 @@ until an owner connects a destination to a specific OAuth grant.
    sending account in **Configuración → Correos**. The authenticated SMTP login
    must match the sender; TLS is required. In the assistant call
    `mcp_assistant_wake_status`. If the tools aren't listed, refresh its cached
-   Ristak tool catalog.
+   Ristak tool catalog. For a client with a static tool catalog, call its
+   existing read-only `mcp_runtime_continuity` and open `assistantWake.ownerSettingsPath`
+   on the signed-in installation. Under **Configuración → Developers → Conectar
+   con MCP**, select the corresponding connection and configure its alerts.
+   The link identifies only the intended grant; it is not a bearer credential.
+   Reading/opening settings never enables alerts or sends test mail.
 2. With explicit authorization, call `mcp_assistant_wake_connect` and set
    `authorizeWakeSignals: true` to use the installation's verified Gmail/Google
    Workspace mailbox. Alternatively, use `mcp_assistant_wake_verify_request`

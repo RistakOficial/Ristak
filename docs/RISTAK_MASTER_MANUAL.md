@@ -11853,8 +11853,14 @@ versiones anteriores; el MCP actual ya no genera nuevas. Sus tablas, junto con
 invitaciones y eventos/ack, quedan bloqueadas del CRUD genérico y sólo se operan
 por sus rutas internas dedicadas.
 
-El usuario administra estas conexiones en
-`Configuracion > Developers > Conectar con MCP`. El frontend consulta
+El propietario también puede conectar los avisos desde la fila de su propio
+asistente en **Configuración > Developers > Conectar con MCP > Conexiones
+autorizadas > Configurar**. Abrir la fila sólo consulta el estado. Conectar,
+enviar la prueba sintética y desconectar son acciones separadas. El
+`ownerSettingsPath` de `mcp_runtime_continuity` abre esa misma fila para
+clientes con un catálogo anterior. Las rutas privadas del panel de avisos viven
+bajo `/api/api-access/mcp/connections/:id/wake` y vuelven a verificar sesión
+del propietario, grant, permisos y buzón. El frontend consulta
 `GET /api/api-access/mcp/status` y
 `GET /api/api-access/mcp/connections`; revoca una autorizacion con
 `DELETE /api/api-access/mcp/connections/:id`. Las fechas de negocio que entren
