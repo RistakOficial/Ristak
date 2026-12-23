@@ -11,6 +11,7 @@ import {
   syncInboundEmailOnce,
   testInboundEmailConnection
 } from '../services/emailService.js'
+import { reconcileAssistantWakeMailbox } from '../services/assistantWakeConnectionService.js'
 import { syncRegisteredIntegrationCronsForProvider } from '../jobs/integrationCronRegistry.js'
 import { logger } from '../utils/logger.js'
 
@@ -51,6 +52,7 @@ export async function getEmailStatusView(req, res) {
 export async function connectEmailView(req, res) {
   try {
     const data = await connectEmail(req.body || {})
+    await reconcileAssistantWakeMailbox().catch(error => logger.warn(`No se pudo sincronizar el aviso al asistente: ${error.message}`))
     await syncRegisteredIntegrationCronsForProvider('email', { reason: 'email-connected' }).catch(error => {
       logger.warn(`No se pudo sincronizar cron de correo: ${error.message}`)
     })
@@ -159,6 +161,7 @@ export async function saveEmailSignatureView(req, res) {
 export async function disconnectEmailView(req, res) {
   try {
     const data = await disconnectEmail()
+    await reconcileAssistantWakeMailbox().catch(error => logger.warn(`No se pudo sincronizar el aviso al asistente: ${error.message}`))
     await syncRegisteredIntegrationCronsForProvider('email', { reason: 'email-disconnected' }).catch(error => {
       logger.warn(`No se pudo apagar cron de correo: ${error.message}`)
     })

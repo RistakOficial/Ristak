@@ -1,4 +1,5 @@
 import {
+  isAssistantWakeConnected,
   isConektaConnected,
   isEmailInboundConnected,
   isGoogleCalendarConnected,
@@ -19,6 +20,7 @@ import { canReportIntegrationHealth } from '../services/integrationHealthReports
 import { startIntegrationHealthReportsCron, stopIntegrationHealthReportsCron } from './integrationHealthReports.cron.js'
 import { startGigstackInvoiceJobsCron, stopGigstackInvoiceJobsCron } from './gigstackInvoiceJobs.cron.js'
 import { startConektaPaymentPlansCron, stopConektaPaymentPlansCron } from './conektaPaymentPlans.cron.js'
+import { startAssistantWakeCron, stopAssistantWakeCron } from './assistantWake.cron.js'
 import { startEmailInboundSyncCron, stopEmailInboundSyncCron } from './emailInboundSync.cron.js'
 import { startGoogleCalendarSyncCron, stopGoogleCalendarSyncCron } from './googleCalendarSync.cron.js'
 import {
@@ -194,6 +196,15 @@ export function registerIntegrationCrons() {
     isEnabled: isWhatsAppQrConnected,
     start: startWhatsAppQrWatchdogCron,
     stop: stopWhatsAppQrWatchdogCron
+  })
+
+  registerIntegrationCron({
+    name: 'assistant-wake',
+    label: 'Señales para asistentes conectados',
+    provider: 'assistant-wake',
+    isEnabled: isAssistantWakeConnected,
+    start: startAssistantWakeCron,
+    stop: stopAssistantWakeCron
   })
 
   registerIntegrationCron({

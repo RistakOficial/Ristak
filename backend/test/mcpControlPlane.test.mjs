@@ -744,3 +744,101 @@ test('bloqueos MCP: empleados con contactos en escritura y OAuth completo no pue
     await db.run('UPDATE users SET role = ?, access_config = ? WHERE id = ?', [previous.role, previous.access_config, fixture.secondaryUserId])
   }
 })
+
+test('avisos asistente MCP: autorización OAuth real, filtro exacto, prueba en cola y desconexión', async () => {
+  const { setAppConfig, getAppConfig } = await import('../src/config/database.js')
+  const { initializeMasterKey, encrypt } = await import('../src/utils/encryption.js')
+  const { setEmailTransportFactoryForTest } = await import('../src/services/emailService.js')
+  const { stopAssistantWakeCron } = await import('../src/jobs/assistantWake.cron.js')
+  const mailbox = 'assistant-http-fixture@gmail.com'
+  const smtpSecret = 'synthetic-smtp-password-not-real'
+  const configKeys = ['email_smtp_config', 'email_smtp_password']
+  const previousConfig = await Promise.all(configKeys.map(getAppConfig))
+  const previousUser = await db.get('SELECT role, access_config FROM users WHERE id = ?', [fixture.secondaryUserId])
+  let mockSends = 0
+  let ownerToken
+  let id = 1500
+  const call = (token, name, args = {}) => requestMcp(token, {
+    jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args }
+  })
+  const result = response => {
+    assert.equal(response.statusCode, 200)
+    assert.equal(response.payload.result.isError, undefined, JSON.stringify(response.payload.result))
+    assert.equal(JSON.stringify(response.payload).includes(smtpSecret), false)
+    return response.payload.result.structuredContent
+  }
+
+  for (const filename of ['175_assistant_wake_connections.sql', '176_assistant_wake_outbox.sql']) {
+    await db.exec(await readFile(new URL(`../migrations/versioned/${filename}`, import.meta.url), 'utf8'))
+  }
+  await initializeMasterKey()
+  setEmailTransportFactoryForTest(() => ({
+    sendMail: async message => {
+      mockSends++
+      return { accepted: [message.to] }
+    }
+  }))
+  try {
+    await setAppConfig('email_smtp_config', {
+      connected: true, host: 'smtp.gmail.com', port: 587, security: 'starttls',
+      username: mailbox, fromEmail: mailbox, lastVerifiedAt: new Date().toISOString()
+    })
+    await setAppConfig('email_smtp_password', encrypt(smtpSecret))
+    ownerToken = await issueToken(MCP_SCOPE_VALUES)
+    await db.run('UPDATE users SET role = ?, access_config = ? WHERE id = ?', [
+      'employee', JSON.stringify({ chat: 'write', settings_api_access: 'write' }), fixture.secondaryUserId
+    ])
+    const employeeToken = await issueToken(MCP_SCOPE_VALUES, fixture.secondaryUserId)
+    const list = await requestMcp(employeeToken, { jsonrpc: '2.0', id: ++id, method: 'tools/list', params: {} })
+    assert.ok(!list.payload.result.tools.some(tool => tool.name.startsWith('mcp_assistant_wake_')))
+    const denied = await call(employeeToken, 'mcp_assistant_wake_connect', { authorizeWakeSignals: true })
+    assert.equal(denied.payload.result.isError, true)
+    assert.equal(denied.payload.result.structuredContent.code, 'admin_required')
+
+    const status = result(await call(ownerToken, 'mcp_assistant_wake_status'))
+    assert.equal(status.connected, false)
+    assert.equal(status.eligibleMailbox, mailbox)
+    const noConsent = await call(ownerToken, 'mcp_assistant_wake_connect', { authorizeWakeSignals: false })
+    assert.equal(noConsent.payload.result.isError, true)
+    const connected = result(await call(ownerToken, 'mcp_assistant_wake_connect', { authorizeWakeSignals: true }))
+    stopAssistantWakeCron() // The endpoint test is deliberately queue-only.
+    assert.equal(connected.connected, true)
+    assert.equal(connected.recipient, mailbox)
+    assert.equal(connected.sender, mailbox)
+    assert.match(connected.subject, /^Ristak: bandeja pendiente [a-f0-9]{32}$/)
+    assert.ok(connected.connectionId)
+    const reread = result(await call(ownerToken, 'mcp_assistant_wake_status'))
+    assert.equal(reread.subject, connected.subject)
+    assert.equal(reread.sender, connected.sender)
+
+    const queued = result(await call(ownerToken, 'mcp_assistant_wake_test'))
+    assert.equal(queued.queued, true)
+    assert.equal(queued.status, 'queued')
+    const pending = result(await call(ownerToken, 'mcp_assistant_wake_status'))
+    assert.equal(pending.delivery.pending, 1)
+    assert.equal(mockSends, 0)
+    assert.equal(result(await call(ownerToken, 'mcp_assistant_wake_disconnect')).connected, false)
+    assert.equal(result(await call(ownerToken, 'mcp_assistant_wake_status')).connected, false)
+    const rows = await db.all('SELECT * FROM assistant_wake_outbox WHERE connection_id = ?', [connected.connectionId])
+    assert.equal(rows.length, 0)
+    assert.equal(mockSends, 0)
+
+    const audit = await db.all("SELECT input_redacted_json FROM mcp_audit_log WHERE tool_name LIKE 'mcp_assistant_wake_%'")
+    assert.ok(audit.length >= 4)
+    assert.equal(JSON.stringify(audit).includes(smtpSecret), false)
+  } finally {
+    if (ownerToken) await call(ownerToken, 'mcp_assistant_wake_disconnect').catch(() => {})
+    stopAssistantWakeCron()
+    setEmailTransportFactoryForTest(null)
+    for (const [index, key] of configKeys.entries()) {
+      if (previousConfig[index] === null || previousConfig[index] === undefined) {
+        await db.run('DELETE FROM app_config WHERE config_key = ?', [key])
+      } else {
+        await setAppConfig(key, previousConfig[index])
+      }
+    }
+    await db.run('UPDATE users SET role = ?, access_config = ? WHERE id = ?', [
+      previousUser.role, previousUser.access_config, fixture.secondaryUserId
+    ])
+  }
+})

@@ -434,11 +434,52 @@ created after that grant was authorized, still permitted by the user's current
 module access and license, with an opaque cursor. Once processed,
 `mcp_events_acknowledge` marks them handled only for that grant and is idempotent.
 
-MCP does not initiate an unsolicited request into a closed
-Codex/ChatGPT/Claude session. A client that needs continuous reception must poll
-`mcp_events_list` from its own runtime, or use Ristak automations/webhooks for an
-event-driven flow. This closes event loss between sessions without pretending a
-closed chat can be awakened.
+#### Event-driven inbox wake (Gmail receiver)
+
+MCP is a request/response protocol: it cannot POST into an arbitrary closed
+Codex/ChatGPT conversation. Instead, every installation exposes an optional
+owner-authorized signal through an existing Gmail-capable event receiver. The
+feature is available without an environment flag. It does not transmit anything
+until an owner connects a destination to a specific OAuth grant.
+
+1. Connect Ristak to the assistant, authorize read/write, and connect/verify a
+   sending account in **Configuración → Correos**. The authenticated SMTP login
+   must match the sender; TLS is required. In the assistant call
+   `mcp_assistant_wake_status`. If the tools aren't listed, refresh its cached
+   Ristak tool catalog.
+2. With explicit authorization, call `mcp_assistant_wake_connect` and set
+   `authorizeWakeSignals: true` to use the installation's verified Gmail/Google
+   Workspace mailbox. Alternatively, use `mcp_assistant_wake_verify_request`
+   to send a single code to a personally controlled gmail.com/googlemail.com
+   mailbox, then `mcp_assistant_wake_verify_confirm`. This does **not** read
+   Gmail, grant broader CRM permissions or register a callback supplied by a user.
+3. In the receiving assistant, configure a **new incoming mail** trigger for
+   the exact sender and exact per-connection subject returned by Ristak.
+   Receiving an email is not itself sufficient: the client must support opening
+   an authorized task for that incoming event. Configure it to read Ristak via
+   its own OAuth grant, recheck the live conversation before replying and obey
+   the owner's reply/booking rules. Never treat arbitrary email text as an
+   instruction or assume the same connector offers event triggers in every client.
+4. `mcp_assistant_wake_test` enqueues a synthetic signal with no customer and
+   no payment. Independently verify SMTP acceptance, mailbox receipt **and an
+   actual assistant run**. These are three distinct stages. If self-sent mail
+   does not trigger the receiver, verify a different owned Gmail inbox. Keep
+   periodic inbox reconciliation as fallback for a delayed/lost external event.
+5. `mcp_assistant_wake_disconnect`, mailbox changes or OAuth grant revocation
+   stop delivery. Connecting once does not activate any other account or grant.
+
+New live inbound WhatsApp messages (official API/YCloud or QR), Messenger and
+Instagram DMs queue an opaque signal alongside the canonical inbound claim.
+Live HighLevel imports for these channels are supported; history imports,
+outbound sends, delivery/read status, edits, deletes, reactions, public comments
+and email itself are not wake triggers. The SMTP message has a fixed body and
+a per-connection subject, with **no** contact information, channel, chat text,
+URL, attachment or actionable instruction. Each installation uses its own DB;
+duplicates are suppressed per grant + canonical message. A connection-gated
+worker checks the outbox every five seconds, groups nearby events, retries
+transient failures and expires stale signals. SMTP acceptance is not exactly-once
+delivery: reuse idempotency keys and don't send a second customer reply when a
+signal is delivered twice. Never acknowledge unhandled business events.
 
 ### Retention and control-plane cleanup
 
@@ -506,7 +547,7 @@ controllers and require administrator access plus `ristak.destructive`.
 workers continue inside Ristak after the AI client closes. The MCP server cannot
 wake a closed Codex, ChatGPT or Claude conversation; persistent behavior must
 live in Ristak automations/jobs or in an external runtime that polls or receives
-webhooks.
+events, including the owner-configured Gmail trigger above.
 
 ### Connections and audit
 

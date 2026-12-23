@@ -1,3 +1,4 @@
+import { removeAssistantWakeForGrant } from '../services/assistantWakeConnectionService.js'
 import { logger } from '../utils/logger.js'
 import {
   MCP_SCOPE_VALUES,
@@ -154,6 +155,7 @@ export async function revokeMcpConnection(req, res) {
       return res.status(404).json({ success: false, error: 'Conexión no encontrada.' })
     }
 
+    await removeAssistantWakeForGrant(grantId).catch(error => logger.warn(`No se pudo retirar el aviso al asistente: ${error.message}`))
     logger.info(`Conexión MCP revocada por usuario ${req.user.userId}: ${grantId}`)
     res.json({ success: true, id: grantId })
   } catch (error) {

@@ -364,3 +364,8 @@ export async function isAnyRecurringPaymentProviderConnected() {
   ])
   return states.some(Boolean)
 }
+
+export async function isAssistantWakeConnected() {
+  const { getActiveAssistantWakeConnections } = await import('./assistantWakeConnectionService.js')
+  return (await getActiveAssistantWakeConnections({ checkLicense: false })).length > 0
+}

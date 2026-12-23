@@ -4969,6 +4969,8 @@ export async function upsertMetaSocialMessage({ socialContactId, contactId, soci
         contactId,
         messageTimestamp: socialMessage.messageTimestamp,
         incrementUnread: !historyImport,
+        wakeAssistant: !historyImport && ['messenger', 'instagram'].includes(socialMessage.platform) &&
+          !['comment', 'comment_reply_public', 'comment_reply_private', 'referral', 'reaction'].includes(messageType),
         database: transactionDatabase
       })
       : null

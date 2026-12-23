@@ -1,4 +1,5 @@
 import { db } from '../config/database.js'
+import { enqueueAssistantWake } from './assistantWakeOutboxService.js'
 import { logger } from '../utils/logger.js'
 
 let sqliteInboundClaimQueue = Promise.resolve()
@@ -154,6 +155,7 @@ export async function claimInboundChatMessage({
   contactId,
   messageTimestamp,
   incrementUnread = true,
+  wakeAssistant = false,
   database = db
 } = {}) {
   const cleanChannel = cleanString(channel).toLowerCase()
@@ -181,6 +183,12 @@ export async function claimInboundChatMessage({
         contactId: cleanContactId,
         occurredAt
       }
+    }
+
+    // Bind the wake to the same commit as the winning live inbound claim.
+    // The outbox sees an opaque canonical key only, never the thread or its text.
+    if (wakeAssistant && incrementUnread) {
+      await enqueueAssistantWake({ eventId: cleanChannel + ':' + cleanMessageId, database: adapter })
     }
 
     const unread = incrementUnread

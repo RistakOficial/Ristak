@@ -11838,7 +11838,12 @@ después de autorizar cada grant, filtrada nuevamente por permisos y licencia;
 `mcp_events_acknowledge` registra un acuse idempotente sólo para esa conexión.
 Los eventos duran 30 días. Ningún MCP puede despertar por sí solo una
 conversación de IA que ya fue cerrada: un runtime externo debe consultar esa
-bandeja por polling o usar automatizaciones/webhooks.
+bandeja por polling o usar automatizaciones/webhooks. Para cuentas con receptor
+Gmail, cada propietario puede conectar su propio asistente usando
+`mcp_assistant_wake_connect`. La señal no lleva datos del contacto y sólo
+despierta al asistente si su automatización de correo ya está configurada.
+La prueba completa y las alternativas se describen en [API externa, recibir
+mensajes](EXTERNAL_API_ACCESS.md#event-driven-inbox-wake-gmail-receiver).
 
 El mantenimiento de control plane arranca con el backend y corre cada seis horas
 bajo lock distribuido. Expira invitaciones, elimina idempotencias vencidas,

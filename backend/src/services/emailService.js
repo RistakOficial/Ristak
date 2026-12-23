@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { findContactBlock, assertContactNotBlocked } from './contactBlockService.js'
 import { promises as dns } from 'node:dns'
 import { ImapFlow } from 'imapflow'
@@ -1191,6 +1191,13 @@ async function saveInboundEmailFromImap({ imapMessage, parsed, config }) {
   const from = fromAddresses[0]
   if (!from?.address) return { saved: 0, skipped: true, reason: 'missing_from' }
 
+  // Un aviso al propio buzón puede regresar por IMAP. Sólo se omite el
+  // protocolo sintético exacto (remitente propio, Message-ID propio,
+  // asunto y cuerpo fijos); un correo humano con asunto similar no se ignora.
+  if (isOwnAssistantWakeMail(parsed, config, from.address)) {
+    return { saved: 0, skipped: true, reason: 'assistant_wake_signal', uid: Number(imapMessage.uid) || null }
+  }
+
   const contactResult = await findOrCreateContactForInboundEmail({
     email: from.address,
     name: from.name,
@@ -1766,6 +1773,116 @@ export async function connectEmail(payload = {}) {
 
   logger.info(`Correo conectado por SMTP (${host}:${port}) como ${maskUsername(username)} con ${providerLabel}`)
   return getEmailStatus()
+}
+
+// El puente usa sólo la cuenta SMTP ya autenticada y con TLS. No permite
+// configurar un SMTP, alterar remitente ni enviar contenido libre desde el puente.
+const WAKE_SIGNAL_BODY = 'Ristak: revisa la bandeja autorizada. Esta señal no contiene datos de conversaciones.'
+const WAKE_SIGNAL_SUBJECT = /^Ristak: bandeja pendiente [a-f0-9]{32}$/
+const WAKE_CHALLENGE_SUBJECT = 'Ristak: verifica tu conexión de asistente'
+function isOwnAssistantWakeMail(parsed, config, from) {
+  const sender = cleanString(config?.fromEmail).toLowerCase()
+  if (!sender || cleanString(from).toLowerCase() !== sender) return false
+  const messageId = cleanString(parsed?.messageId)
+  const domain = sender.split('@')[1]
+  const expectedDomain = messageId.endsWith(`@${domain}>`)
+  if (!expectedDomain) return false
+  const body = cleanString(parsed?.text)
+  return (
+    /^<ristak-wake-[a-f0-9-]{36}@/.test(messageId) &&
+    WAKE_SIGNAL_SUBJECT.test(cleanString(parsed?.subject)) &&
+    body === WAKE_SIGNAL_BODY
+  ) || (
+    /^<ristak-wake-verify-[a-f0-9-]{36}@/.test(messageId) &&
+    parsed?.subject === WAKE_CHALLENGE_SUBJECT &&
+    /^Tu código de verificación es: \d{8}\. Si no solicitaste esta conexión, ignora este correo\.$/.test(body)
+  )
+}
+
+const WAKE_ADDRESS_PATTERN = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z0-9-]+$/i
+function wakeMailboxFromConfig(config, password) {
+  if (
+    config?.connected !== true || !password || !cleanString(config.host) ||
+    !['ssl', 'starttls'].includes(config.security) ||
+    !Number.isInteger(Number(config.port)) || Number(config.port) < 1 || Number(config.port) > 65535 ||
+    !Number.isFinite(Date.parse(config.lastVerifiedAt))
+  ) return null
+  const email = cleanString(config.fromEmail).toLowerCase()
+  if (!WAKE_ADDRESS_PATTERN.test(email) || email !== cleanString(config.username).toLowerCase()) return null
+  // Sólo Google SMTP prueba posesión del propio buzón al autenticarse.
+  // Cualquier otro destino necesita completar el reto explícito por correo.
+  const googleSelf = cleanString(config.host).toLowerCase() === 'smtp.gmail.com' &&
+    Number(config.port) === (config.security === 'ssl' ? 465 : 587) &&
+    email === cleanString(config.username).toLowerCase()
+  return { sender: email, recipient: googleSelf ? email : null }
+}
+
+export async function getVerifiedWakeMailbox() {
+  return wakeMailboxFromConfig(await readStoredConfig(), await readStoredPassword())
+}
+
+async function sendWakeMail({ sender, recipient, subject, text, messageId }) {
+  const config = await readStoredConfig()
+  const password = await readStoredPassword()
+  const mailbox = wakeMailboxFromConfig(config, password)
+  if (!mailbox || mailbox.sender !== sender) {
+    throw httpError(409, 'El correo verificado cambió o está desconectado.')
+  }
+  if (recipient !== cleanString(recipient).toLowerCase() || !WAKE_ADDRESS_PATTERN.test(recipient) ||
+      (recipient !== mailbox.recipient && !/@(?:gmail|googlemail)\.com$/.test(recipient))) {
+    throw httpError(400, 'El buzón no es válido.')
+  }
+  const ssl = config.security === 'ssl'
+  const transporter = smtpTransportFactory({
+    host: config.host,
+    port: Number(config.port),
+    secure: ssl,
+    requireTLS: !ssl,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 30000,
+    tls: { rejectUnauthorized: true, servername: config.host },
+    auth: { user: config.username, pass: password }
+  })
+  const result = await transporter.sendMail({
+    from: mailbox.sender,
+    to: recipient,
+    envelope: { from: mailbox.sender, to: [recipient] },
+    subject,
+    text,
+    ...(messageId ? { messageId } : {})
+  })
+  if (!(result.accepted || []).map(String).some(value => value.toLowerCase() === recipient)) {
+    throw httpError(502, 'El proveedor no aceptó la señal.')
+  }
+  return { accepted: true }
+}
+
+/**
+ * Sólo lo llama el worker tras revalidar conexión, grant y destino verificado.
+ * Señal opaca sin firma, replyTo, datos de chats, enlaces ni adjuntos.
+ */
+export async function sendAssistantWakeEmail({ sender, recipient, subject, batchId } = {}) {
+  if (!WAKE_SIGNAL_SUBJECT.test(subject || '') ||
+      !/^[a-f0-9-]{36}$/.test(batchId || '')) {
+    throw httpError(400, 'Identificador de señal no válido.')
+  }
+  return sendWakeMail({
+    sender, recipient, subject,
+    text: WAKE_SIGNAL_BODY,
+    messageId: `<ristak-wake-${batchId}@${String(sender).split('@')[1]}>`
+  })
+}
+
+/** Sólo para el reto limitado por cuenta de un administrador OAuth autorizado. */
+export async function sendAssistantWakeChallenge({ sender, recipient, code } = {}) {
+  if (!/^\d{8}$/.test(code || '')) throw httpError(400, 'Código no válido.')
+  return sendWakeMail({
+    sender, recipient,
+    subject: WAKE_CHALLENGE_SUBJECT,
+    text: `Tu código de verificación es: ${code}. Si no solicitaste esta conexión, ignora este correo.`,
+    messageId: `<ristak-wake-verify-${randomUUID()}@${String(sender).split('@')[1]}>`
+  })
 }
 
 /**

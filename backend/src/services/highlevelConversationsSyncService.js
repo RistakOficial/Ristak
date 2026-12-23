@@ -23,6 +23,7 @@ import { logger } from '../utils/logger.js'
 import { normalizePhoneForStorage } from '../utils/phoneUtils.js'
 import GHLClient from './ghlClient.js'
 import { sendChatMessageNotification } from './pushNotificationsService.js'
+import { enqueueAssistantWake } from './assistantWakeOutboxService.js'
 import { publishChatMessageEvent } from './chatLiveEventsService.js'
 import { recordInboundChatUnread } from './chatReadStateService.js'
 import { captureContactIdentityFromMessage } from './contactMessageIdentityCaptureService.js'
@@ -735,7 +736,8 @@ async function upsertWhatsAppRow({ message, contact, transport, direction, notif
 
   let saved = 0
   let isNew = false
-  const persistRows = async () => {
+  let firstMessageId = null
+  const persistRows = async (database = db) => {
     for (const [index, attachmentUrl] of items.entries()) {
       let localMessageId = hashId('ghl_msg', `${remoteMessageId}:${index}`)
       const duplicateRows = await findHighLevelWhatsAppDuplicateRows({
@@ -801,7 +803,13 @@ async function upsertWhatsAppRow({ message, contact, transport, direction, notif
         rawPayload
       ])
       await deleteDuplicateWhatsAppRows(duplicateRows, localMessageId)
+      firstMessageId ||= localMessageId
       saved++
+    }
+    const channel = getLocalChannelFromWhatsAppTransport(transport)
+    if (firstMessageId && isNew && notifyNewInbound && normalizeDirection(message.direction) === 'inbound' &&
+        (text || attachments.length) && ['whatsapp', 'messenger', 'instagram'].includes(channel)) {
+      await enqueueAssistantWake({ eventId: channel + ':' + firstMessageId, database })
     }
   }
   // Persistencia y notificación son contratos distintos. Incluso una sync
@@ -1011,7 +1019,8 @@ async function upsertMetaRow({ message, contact, platform, direction, notifyNewI
 
   let saved = 0
   let isNew = false
-  const persistRows = async () => {
+  let firstMessageId = null
+  const persistRows = async (database = db) => {
     for (const [index, attachmentUrl] of items.entries()) {
       let localMessageId = hashId('ghl_meta_msg', `${remoteMessageId}:${index}`)
       const duplicateRows = await findHighLevelMetaDuplicateRows({
@@ -1069,7 +1078,13 @@ async function upsertMetaRow({ message, contact, platform, direction, notifyNewI
         rawPayload
       ])
       await deleteDuplicateMetaRows(duplicateRows, localMessageId)
+      firstMessageId ||= localMessageId
       saved++
+    }
+    const channel = platform
+    if (firstMessageId && isNew && notifyNewInbound && normalizeDirection(message.direction) === 'inbound' &&
+        (text || attachments.length) && ['whatsapp', 'messenger', 'instagram'].includes(channel)) {
+      await enqueueAssistantWake({ eventId: channel + ':' + firstMessageId, database })
     }
   }
   if (direction === 'inbound') {

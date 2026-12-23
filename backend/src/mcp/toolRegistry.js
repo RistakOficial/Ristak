@@ -9,6 +9,7 @@ import {
   acknowledgeMcpBusinessEvents,
   listMcpBusinessEvents
 } from '../services/mcpEventInboxService.js'
+import { connectAssistantWake, disconnectAssistantWake, getAssistantWakeStatus, testAssistantWake, requestAssistantWakeChallenge, confirmAssistantWakeChallenge } from '../services/assistantWakeConnectionService.js'
 import { domainToolSpecs } from './domainTools.js'
 import { extendedToolSpecs } from './extendedTools.js'
 import { siteToolSpecs } from './siteTools.js'
@@ -362,7 +363,51 @@ function toolDefinition(spec) {
   }
 }
 
+const assistantWakeTools = [
+  {
+    name: 'mcp_assistant_wake_status', title: 'Consultar avisos de mensajes nuevos para el asistente',
+    description: 'Consulta la conexión de avisos de esta autorización OAuth. Muestra el filtro exacto de remitente y asunto para configurar un disparador en un buzón compatible.',
+    access: 'read', scope: 'ristak.read', execute: getAssistantWakeStatus,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'mcp_assistant_wake_connect', title: 'Autorizar avisos de mensajes nuevos para el asistente',
+    description: 'Sólo con autorización expresa del administrador. Usa el buzón Google SMTP ya verificado de esta instalación y envía señales sin texto, nombre, teléfono ni datos del cliente. No conecta por sí solo un disparador del asistente; usa el filtro devuelto.',
+    access: 'write', scope: 'ristak.write', execute: connectAssistantWake,
+    inputSchema: { type: 'object', properties: { authorizeWakeSignals: { type: 'boolean', enum: [true] } }, required: ['authorizeWakeSignals'], additionalProperties: false }
+  },
+  {
+    name: 'mcp_assistant_wake_verify_request', title: 'Verificar otro buzón Gmail para el asistente',
+    description: 'Con autorización del propietario envía un único código al buzón Gmail elegido. El aviso automático se activa sólo al confirmar el código; no se permite un destino sin verificar.',
+    access: 'write', scope: 'ristak.write', execute: requestAssistantWakeChallenge,
+    inputSchema: { type: 'object', properties: { recipient: { type: 'string', maxLength: 100 }, authorizeVerification: { type: 'boolean', enum: [true] } }, required: ['recipient','authorizeVerification'], additionalProperties: false }
+  },
+  {
+    name: 'mcp_assistant_wake_verify_confirm', title: 'Confirmar buzón Gmail y habilitar avisos',
+    description: 'Confirma el código recibido en Gmail por esta conexión OAuth, con autorización del propietario para enviar las señales sin datos de clientes.',
+    access: 'write', scope: 'ristak.write', execute: confirmAssistantWakeChallenge,
+    inputSchema: { type: 'object', properties: { verificationSecret: { type: 'string', minLength: 8, maxLength: 8 }, authorizeWakeSignals: { type: 'boolean', enum: [true] } }, required: ['verificationSecret','authorizeWakeSignals'], additionalProperties: false }
+  },
+  {
+    name: 'mcp_assistant_wake_disconnect', title: 'Desactivar los avisos de esta conexión',
+    description: 'Revoca los avisos y elimina las señales pendientes únicamente de la conexión OAuth actual.',
+    access: 'write', scope: 'ristak.write', execute: disconnectAssistantWake,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  },
+  {
+    name: 'mcp_assistant_wake_test', title: 'Probar el aviso de mensajes nuevos',
+    description: 'Encola una señal sintética al buzón verificado. No crea mensajes de clientes ni afirma que el asistente despertó; verifica el receptor y su disparador aparte.',
+    access: 'write', scope: 'ristak.write', execute: testAssistantWake,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false }
+  }
+].map(spec => Object.freeze({
+  module: 'settings_api_access', additionalModules: ['chat'], risk: spec.access === 'write' ? 'medium' : 'low',
+  featureKeys: [], adminOnly: true, confirmRequired: false, idempotencyRequired: false,
+  ...spec
+}))
+
 const controlToolSpecs = [
+  ...assistantWakeTools,
   Object.freeze({
     name: 'mcp_search_capabilities',
     title: 'Buscar capacidades de Ristak',

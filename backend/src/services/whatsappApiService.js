@@ -10179,6 +10179,8 @@ async function upsertMessage({
         contactId: localContact.id,
         messageTimestamp,
         incrementUnread: !historyImport && cleanString(messageType).toLowerCase() !== 'edit',
+        wakeAssistant: !historyImport && !businessEcho && !preservedAgentMetadata.sentByAgent &&
+          !['edit', 'revoke', 'status', 'system', 'reaction', 'protocol', 'receipt'].includes(cleanString(messageType).toLowerCase()),
         database: transactionDatabase
       })
       : null

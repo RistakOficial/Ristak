@@ -1332,6 +1332,7 @@ const integrationTools = [
         success: true,
         data: {
           durableMechanisms: [
+            { capability: 'mcp_assistant_wake_connect', continuesAs: 'cola de señales sin datos de clientes para conexiones autorizadas; requiere un disparador de correo en el asistente' },
             { capability: 'chat_schedule_message', continuesAs: 'job de mensajes programados' },
             { capability: 'automations_publish', continuesAs: 'motor de automatizaciones publicado' },
             { capability: 'automations_enroll_contact', continuesAs: 'inscripción persistente' },

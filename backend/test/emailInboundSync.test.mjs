@@ -13,7 +13,7 @@ function uniqueId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 }
 
-function installSingleInboundMessage({ fromEmail, toEmail, subject, uid = 41 }) {
+function installSingleInboundMessage({ fromEmail, toEmail, subject, uid = 41, text = 'Hola, quiero informacion.', messageId = `<imap-${uid}-${fromEmail}>` }) {
   class FakeImapClient {
     async connect() {}
 
@@ -45,9 +45,9 @@ function installSingleInboundMessage({ fromEmail, toEmail, subject, uid = 41 }) 
     to: [{ name: 'Ventas', address: toEmail }],
     replyTo: [{ name: 'Cliente IMAP', address: fromEmail }],
     subject,
-    text: 'Hola, quiero informacion.',
+    text,
     html: '<p>Hola, quiero informacion.</p>',
-    messageId: `<imap-${uid}-${fromEmail}>`,
+    messageId,
     date: '2026-07-04T18:00:00.000Z',
     attachments: []
   }))
@@ -192,5 +192,46 @@ test('syncInboundEmailOnce crea contacto desde correo desconocido solo cuando el
     assert.equal(config.inbound.lastError, null)
   } finally {
     await cleanupInboundTest({ fromEmail, subject })
+  }
+})
+
+test('IMAP no convierte las señales y retos propios del asistente en chats o contactos', async () => {
+  await initializeMasterKey()
+  const self = 'owner@example.test'
+  const fixtures = [
+    {
+      subject: 'Ristak: bandeja pendiente ' + 'a'.repeat(32),
+      text: 'Ristak: revisa la bandeja autorizada. Esta señal no contiene datos de conversaciones.',
+      messageId: '<ristak-wake-12345678-1234-1234-1234-123456789012@example.test>'
+    },
+    {
+      subject: 'Ristak: verifica tu conexión de asistente',
+      text: 'Tu código de verificación es: 12345678. Si no solicitaste esta conexión, ignora este correo.',
+      messageId: '<ristak-wake-verify-12345678-1234-1234-1234-123456789012@example.test>'
+    }
+  ]
+  for (const fixture of fixtures) {
+    installSingleInboundMessage({ fromEmail: self, toEmail: self, ...fixture })
+    try {
+      await configureInboundEmail({ toEmail: self, createContactsFromUnknownSenders: true })
+      const result = await syncInboundEmailOnce({ reason: 'test' })
+      assert.equal(result.imported, 0)
+      assert.equal(result.lastSeenUid, 41)
+      assert.equal(await db.get('SELECT id FROM contacts WHERE email = ?', [self]), null)
+      assert.equal(await db.get('SELECT id FROM email_messages WHERE subject = ?', [fixture.subject]), null)
+    } finally {
+      await cleanupInboundTest({ fromEmail: self, subject: fixture.subject })
+    }
+  }
+
+  // El mismo asunto por sí solo no convierte un correo humano en señal.
+  const human = { subject: fixtures[0].subject, fromEmail: self, toEmail: self }
+  installSingleInboundMessage(human)
+  try {
+    await configureInboundEmail({ toEmail: self, createContactsFromUnknownSenders: true })
+    const result = await syncInboundEmailOnce({ reason: 'test' })
+    assert.equal(result.imported, 1)
+  } finally {
+    await cleanupInboundTest(human)
   }
 })
